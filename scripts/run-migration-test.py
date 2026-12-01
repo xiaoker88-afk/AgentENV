@@ -33,7 +33,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--concurrency", type=int, help="number of simultaneous migrations; prompted if omitted"
     )
-    parser.add_argument("--image", help="complete OCI image reference; prompted if omitted")
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--image", help="complete OCI image reference; prompted if neither source is supplied")
+    source.add_argument("--template-id", help="existing template/snapshot ID or alias; inherits template CPU/memory/disk")
     parser.add_argument(
         "--summarize",
         type=pathlib.Path,
@@ -479,19 +481,17 @@ def create_sandbox(
     image: str,
     memory_mb: int = 512,
     disk_mb: int = 65536,
+    template_id: str | None = None,
 ) -> dict:
+    body = {"templateID": template_id, "timeout": 3600, "secure": False} if template_id else {
+        "image": image, "timeout": 3600, "cpuCount": 1,
+        "memoryMB": memory_mb, "diskSizeMB": disk_mb, "secure": False,
+    }
     result = http_request(
         "POST",
-        f"{source_runtime.rstrip('/')}/sandboxes-cold",
+        f"{source_runtime.rstrip('/')}/{'sandboxes' if template_id else 'sandboxes-cold'}",
         api_key,
-        body={
-            "image": image,
-            "timeout": 3600,
-            "cpuCount": 1,
-            "memoryMB": memory_mb,
-            "diskSizeMB": disk_mb,
-            "secure": False,
-        },
+        body=body,
         timeout=600,
     )
     if result["ok"]:
@@ -1056,6 +1056,7 @@ def summarize_run(
         "started_at",
         "finished_at",
         "image",
+        "template_id",
         "concurrency",
         "source_runtime",
         "gateway",
@@ -1260,6 +1261,8 @@ def summarize_run(
     summary = [f"# 迁移测试汇总：{run_dir.name}", "",
                f"传输后端：`{transport}`；状态：`{run_info.get('status', 'unknown')}`；"
                f"并发数：{run_info.get('concurrency', 'unknown')}。", "",
+               f"创建来源：`{run_info.get('template_id') or run_info.get('image') or 'unknown'}`；"
+               f"资源：`{json.dumps(run_info.get('sandbox_resources', {}), ensure_ascii=False)}`。", "",
                "## 阶段时延", "",
                "单位 ms；缺失阶段不补零。父子阶段及并行阶段不能直接相加。", "",
                "| 节点 | 阶段 | 来源 / 状态 | 样本数 | 平均 | P50 | P95 | 最小 | 最大 |",
@@ -1330,22 +1333,22 @@ def main() -> int:
     if args.summarize:
         print(summarize_run(args.summarize.resolve(), args.output, args.transport))
         return 0
-    if args.concurrency is None or not args.image:
+    if args.concurrency is None or not (args.image or args.template_id):
         if not sys.stdin.isatty():
             raise TestFailure(
-                "--concurrency and --image are required without an interactive terminal"
+                "--concurrency and either --image or --template-id are required without an interactive terminal"
             )
         if args.concurrency is None:
             args.concurrency = int(input("并发数: "))
-        if not args.image:
+        if not (args.image or args.template_id):
             args.image = input("完整镜像地址: ").strip()
-    if args.concurrency < 1 or not args.image:
-        raise TestFailure("concurrency must be >= 1 and image must not be empty")
+    if args.concurrency < 1 or not (args.image or args.template_id):
+        raise TestFailure("concurrency must be >= 1 and a source must not be empty")
     if args.memory_workload_mib < 0 or args.disk_workload_mib < 0:
         raise TestFailure("workload sizes must be >= 0")
     if args.sandbox_memory_mb < 1 or args.sandbox_disk_mb < 1:
         raise TestFailure("sandbox memory and disk sizes must be >= 1")
-    if args.memory_workload_mib >= args.sandbox_memory_mb:
+    if not args.template_id and args.memory_workload_mib >= args.sandbox_memory_mb:
         raise TestFailure("memory workload must be smaller than sandbox memory")
     api_key = os.environ.get("AENV_API_KEY", "")
     if not api_key:
@@ -1366,6 +1369,7 @@ def main() -> int:
         "status": "running",
         "started_at": utc_now(),
         "image": args.image,
+        "template_id": args.template_id,
         "concurrency": args.concurrency,
         "source_runtime": args.source_runtime,
         "gateway": args.gateway,
@@ -1399,6 +1403,12 @@ def main() -> int:
         "journal_scope": "preparation",
         "ublk_log_path": args.ublk_log_path,
     }
+    if args.template_id:
+        run_info["sandbox_resources"] = {
+            "inherited_from_template": args.template_id,
+            "timeout_seconds": 3600, "secure": False,
+        }
+        print("[create] template mode: CPU/memory/disk inherited; --sandbox-memory-mb/--sandbox-disk-mb do not override template resources", flush=True)
     write_run_info(run_info_path, run_info)
     cursors: dict[str, str] = {}
     ublk_offsets: dict[str, int] = {}
@@ -1435,13 +1445,14 @@ def main() -> int:
             ublk_offsets[label] = remote_file_size(target, args.ublk_log_path, f"{label} ublk log")
         creation_started = time.monotonic()
         for index in range(args.concurrency):
-            print(f"[create {index + 1}/{args.concurrency}] {args.image}", flush=True)
+            print(f"[create {index + 1}/{args.concurrency}] {args.template_id or args.image}", flush=True)
             creation = create_sandbox(
                 args.source_runtime,
                 api_key,
                 args.image,
                 args.sandbox_memory_mb,
                 args.sandbox_disk_mb,
+                **({"template_id": args.template_id} if args.template_id else {}),
             )
             creation["index"] = index + 1
             run_info["creations"].append(creation)

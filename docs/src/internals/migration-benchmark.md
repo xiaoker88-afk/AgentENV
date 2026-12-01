@@ -143,4 +143,24 @@ sandbox 归属时，仅采用节点级统计。
 
 准备阶段已移除 SHA-256。所有 workload 写完后，在源沙箱内部执行 `sync; echo 3 > /proc/sys/vm/drop_caches`，清理 guest 的可回收文件页和目录缓存，再迁移。清理命令需要 guest 权限，失败会使准备失败，记录位于 run-info 的 workload 准备结果 `guest_cache_cleanup` 中。它不会删除文件，也不会丢弃 `/dev/shm` 的 tmpfs workload；不能清除目标宿主机的全部缓存，仍配合原有目标缓存清理。此举减少一个实验变量，不保证消除调度、存储、网络等波动。
 
+### 从已有模板创建测试沙箱
+
+`--template-id` 和 `--image` 二选一。模板模式调用源 Runtime 的 `POST /sandboxes`，每次生成新的沙箱 ID，随后进行相同的数据准备、guest 缓存清理、迁移和读回。模板必须是源 Runtime 可解析的已提交快照 ID 或别名；它不是 OCI 镜像引用。不要使用已有运行沙箱的 ID。
+
+```bash
+# 前提：AENV_API_KEY 已注入；下面模板值、B SSH 地址需要替换。
+python3 scripts/run-migration-test.py \
+  --concurrency 1 \
+  --template-id '替换为实际模板ID或别名' \
+  --target-node node-b \
+  --source-runtime http://127.0.0.1:8000 \
+  --gateway http://127.0.0.1:8081 \
+  --node-b-ssh root@90.96.10.112 \
+  --transport urma \
+  --memory-workload-mib 0 \
+  --disk-workload-mib 100
+```
+
+模板模式继承 CPU/内存/磁盘资源，`--sandbox-memory-mb` 和 `--sandbox-disk-mb` 不覆盖它们；请先保证模板的内存和磁盘足以容纳 workload。`--concurrency 8` 会从同一模板创建 8 个不同沙箱。报告记录 template_id 和资源继承来源；`--transport` 只是标记，切换后端仍需修改两节点配置并重启。默认目标缓存清理会停止目标 Runtime，使用模板并不会跳过这一步。
+
 每次运行及重新汇总旧日志时，额外生成 `<run_dir>/summary.md`，开头为中文阶段时延表（平均、P50、P95、最小、最大），随后是逐沙箱读取吞吐和已观测 Layer 统计。读取吞吐采用逻辑字节 / 整次命令耗时，不等同网络带宽；Layer 字节可能包含重复 range，累计操作耗时也不是并发墙钟时间。未采集阶段不补零。原有 migration-summary.log 和 migration-timeline.log 保留；旧运行重新汇总不会补做缓存清理。

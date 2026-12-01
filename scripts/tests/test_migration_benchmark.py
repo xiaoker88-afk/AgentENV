@@ -424,6 +424,22 @@ class HttpTests(unittest.TestCase):
 
 
 class RunnerTests(unittest.TestCase):
+    def test_template_create_uses_warm_endpoint_and_inherited_resources(self):
+        response = {"ok": True, "response": '{"sandboxID":"s1","templateID":"tpl1"}'}
+        with mock.patch.object(bench, "http_request", return_value=response) as request:
+            result = bench.create_sandbox("http://node-a", "secret", None, template_id="tpl1")
+        self.assertTrue(result["ok"])
+        self.assertEqual(request.call_args.args[:2], ("POST", "http://node-a/sandboxes"))
+        body = request.call_args.kwargs["body"]
+        self.assertEqual(body["templateID"], "tpl1")
+        self.assertNotIn("memoryMB", body)
+        self.assertNotIn("sandboxID", body)
+
+    def test_image_and_template_are_mutually_exclusive(self):
+        with mock.patch.object(sys, "argv", ["runner", "--image", "alpine", "--template-id", "tpl1"]):
+            with self.assertRaises(SystemExit):
+                bench.parse_args()
+
     def test_workload_is_read_with_cat_without_checksum(self):
         outputs = {
             "/dev/shm/aenv-migration-memory.bin": "a" * 64,
