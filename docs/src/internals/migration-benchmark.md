@@ -139,4 +139,8 @@ sandbox 归属时，仅采用节点级统计。
 
 ### 迁移后的读回计时
 
-迁移后在沙箱内执行 `cat <文件> > /dev/null`，避免哈希计算及文件内容经 API 输出影响读取计时。`workload.read_operation` 为 `cat`，结果中的 `checksum_matches` 为 null，文本报告显示 `not_checked`。成功仅表示读取命令成功，不表示内容一致；文件字节数采用准备阶段记录的预期大小。迁移前的数据生成和 SHA-256 记录保留，以保持原有准备流程；本轮读回不进行摘要比较。
+迁移后在沙箱内执行 `cat <文件> > /dev/null`，避免哈希计算及文件内容经 API 输出影响读取计时。`workload.read_operation` 为 `cat`，结果中的 `checksum_matches` 为 null，文本报告显示 `not_checked`。成功仅表示读取命令成功，不表示内容一致；文件字节数采用准备阶段记录的预期大小。
+
+准备阶段已移除 SHA-256。所有 workload 写完后，在源沙箱内部执行 `sync; echo 3 > /proc/sys/vm/drop_caches`，清理 guest 的可回收文件页和目录缓存，再迁移。清理命令需要 guest 权限，失败会使准备失败，记录位于 run-info 的 workload 准备结果 `guest_cache_cleanup` 中。它不会删除文件，也不会丢弃 `/dev/shm` 的 tmpfs workload；不能清除目标宿主机的全部缓存，仍配合原有目标缓存清理。此举减少一个实验变量，不保证消除调度、存储、网络等波动。
+
+每次运行及重新汇总旧日志时，额外生成 `<run_dir>/summary.md`，开头为中文阶段时延表（平均、P50、P95、最小、最大），随后是逐沙箱读取吞吐和已观测 Layer 统计。读取吞吐采用逻辑字节 / 整次命令耗时，不等同网络带宽；Layer 字节可能包含重复 range，累计操作耗时也不是并发墙钟时间。未采集阶段不补零。原有 migration-summary.log 和 migration-timeline.log 保留；旧运行重新汇总不会补做缓存清理。

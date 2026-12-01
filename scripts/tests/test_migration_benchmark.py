@@ -335,6 +335,10 @@ class ReportTests(unittest.TestCase):
             )
             self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("migration_total", (self.root / "migration-summary.log").read_text())
+        readable = (self.root / "summary.md").read_text()
+        self.assertIn("迁移接口总时间", readable)
+        self.assertIn("| 节点 | 阶段 |", readable)
+        self.assertIn("不能当作网卡带宽", readable)
 
 
 class HttpTests(unittest.TestCase):
@@ -427,6 +431,10 @@ class RunnerTests(unittest.TestCase):
         }
 
         def execute(_binary, _gateway, _sandbox, command, **_kwargs):
+            self.assertNotIn("sha256", command)
+            if "drop_caches" in command:
+                self.assertEqual(command, "set -eu; sync; echo 3 > /proc/sys/vm/drop_caches")
+                return {"ok": True, "exit_code": 0, "duration_ms": 1, "stdout": "", "stderr": ""}
             path = next(path for path in outputs if path in command)
             if "dd if=" not in command:
                 self.assertEqual(command, f"cat {path} > /dev/null")
@@ -442,11 +450,22 @@ class RunnerTests(unittest.TestCase):
             prepared = bench.prepare_workload("aenv", "http://gateway", "s1", 4, 8)
             verified = bench.verify_workload("aenv", "http://gateway", "s1", prepared)
         self.assertTrue(prepared["ok"])
+        self.assertTrue(prepared["guest_cache_cleanup"]["ok"])
+        self.assertNotIn("sha256", prepared["artifacts"]["disk"])
         self.assertTrue(verified["ok"])
         self.assertEqual(prepared["artifacts"]["memory"]["size_bytes"], 4 * 1024 * 1024)
         self.assertEqual(verified["artifacts"]["disk"]["throughput_mib_s"], 400.0)
         self.assertIsNone(verified["artifacts"]["memory"]["checksum_matches"])
         self.assertEqual(verified["artifacts"]["disk"]["read_operation"], "cat")
+
+    def test_guest_cache_cleanup_failure_fails_preparation(self):
+        def execute(_binary, _gateway, _sandbox, command, **_kwargs):
+            return {"ok": "drop_caches" not in command, "duration_ms": 1,
+                    "stdout": "", "stderr": "permission denied"}
+        with mock.patch.object(bench, "sandbox_exec", side_effect=execute):
+            result = bench.prepare_workload("aenv", "http://gateway", "s1", 0, 1)
+        self.assertFalse(result["ok"])
+        self.assertFalse(result["guest_cache_cleanup"]["ok"])
 
     def test_default_topology_runs_on_a_and_only_uses_ssh_for_b(self):
         with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(

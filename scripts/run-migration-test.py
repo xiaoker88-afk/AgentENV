@@ -506,7 +506,6 @@ def create_sandbox(
     return result
 
 
-SHA256 = re.compile(r"(?m)^([0-9a-fA-F]{64})\s+")
 WORKLOAD_PATHS = {
     "memory": "/dev/shm/aenv-migration-memory.bin",
     "disk": "/opt/agentenv-test/aenv-migration-disk.bin",
@@ -550,11 +549,6 @@ def sandbox_exec(
         }
 
 
-def extract_sha256(result: dict) -> str | None:
-    match = SHA256.search(result.get("stdout", ""))
-    return match.group(1).lower() if match else None
-
-
 def prepare_workload(
     aenv_binary: str,
     gateway: str,
@@ -571,19 +565,26 @@ def prepare_workload(
         command = (
             f"set -eu; mkdir -p {shlex.quote(parent)}; "
             f"dd if=/dev/urandom of={shlex.quote(path)} bs=1048576 count={size_mib} 2>/dev/null; "
-            f"sync; sha256sum {shlex.quote(path)}"
+            "sync"
         )
         result = sandbox_exec(aenv_binary, gateway, sandbox_id, command)
-        checksum = extract_sha256(result)
         artifact = {
             "path": path,
             "size_bytes": size_mib * 1024 * 1024,
-            "sha256": checksum,
             **result,
         }
         prepared["artifacts"][kind] = artifact
-        if not result["ok"] or checksum is None:
+        if not result["ok"]:
             prepared["ok"] = False
+    # Clear the source guest's file cache only after all workload writes.
+    # tmpfs memory workload is retained; drop_caches does not discard its data.
+    if prepared["ok"] and prepared["artifacts"]:
+        cleanup = sandbox_exec(
+            aenv_binary, gateway, sandbox_id,
+            "set -eu; sync; echo 3 > /proc/sys/vm/drop_caches",
+        )
+        prepared["guest_cache_cleanup"] = cleanup
+        prepared["ok"] = cleanup["ok"]
     return prepared
 
 
@@ -1255,6 +1256,72 @@ def summarize_run(
     lines.append("timeline=migration-timeline.log")
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    # Keep the existing machine-readable text report and add a readable entry point.
+    summary = [f"# 迁移测试汇总：{run_dir.name}", "",
+               f"传输后端：`{transport}`；状态：`{run_info.get('status', 'unknown')}`；"
+               f"并发数：{run_info.get('concurrency', 'unknown')}。", "",
+               "## 阶段时延", "",
+               "单位 ms；缺失阶段不补零。父子阶段及并行阶段不能直接相加。", "",
+               "| 节点 | 阶段 | 来源 / 状态 | 样本数 | 平均 | P50 | P95 | 最小 | 最大 |",
+               "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |"]
+    labels = {
+        "migration_total": "迁移接口总时间", "source_snapshot": "源端捕获并发布快照",
+        "source_delete": "删除源沙箱", "target_restore": "目标端恢复总时间",
+        "source_lookup": "查询源节点", "target_lookup": "查询目标节点",
+        "source_metadata": "读取源沙箱信息", "assignment_update": "更新节点绑定",
+        "snapshot_repository_publish": "S3/仓库发布",
+        "snapshot_p2p_prepare": "P2P 提前准备（与仓库发布并行）",
+        "snapshot_p2p_publish": "提交后 P2P 发布",
+        "snapshot_record_load": "读取快照记录", "snapshot_runtime_resolve": "解析恢复信息",
+        "snapshot_vm_state_fetch": "获取 VM state", "snapshot_manifest_fetch": "获取 manifest",
+        "restore_prepare": "准备设备与网络", "restore_snapshot_load": "加载 Firecracker 快照",
+        "restore_resume": "恢复执行", "restore_envd_wait": "等待 envd 就绪",
+        "restore_ready_finalize": "就绪后收尾", "restore_launch_finalize": "启动收尾",
+    }
+    for row in stage_statistics(pipeline):
+        name = labels.get(row['stage'], row['stage'])
+        summary.append(
+            f"| {row['node']} | {name} (`{row['stage']}`) | {row['source']} / {row['status']} | "
+            f"{row['n']} | {row['mean']:.3f} | {row['p50']:.3f} | {row['p95']:.3f} | "
+            f"{row['min']:.3f} | {row['max']:.3f} |"
+        )
+    summary += ["", "## 迁移后读取吞吐", "",
+                "这是逻辑文件大小除以整次 aenv exec/cat 耗时，包含命令开销，不能当作网卡带宽。失败读取不计入吞吐。", "",
+                "| 沙箱 | 数据类型 | MiB | 耗时 ms | 有效吞吐 MiB/s | 状态 |",
+                "| --- | --- | ---: | ---: | ---: | --- |"]
+    sizes, durations = [], []
+    for read in run_info.get("post_migration_reads", []):
+        for kind, artifact in read.get("artifacts", {}).items():
+            ok = artifact.get("ok", False)
+            rate = artifact.get("throughput_mib_s") if ok else None
+            summary.append(
+                f"| {read['sandbox_id']} | {kind} | {artifact['size_bytes'] / 1048576:.3f} | "
+                f"{artifact['duration_ms']:.3f} | {rate if rate is not None else '—'} | "
+                f"{'成功' if ok else '失败'} |"
+            )
+            if ok:
+                sizes.append(artifact['size_bytes'])
+                durations.append(artifact['duration_ms'])
+    if durations and sum(durations) > 0:
+        summary += ["", f"成功读取合计 {sum(sizes) / 1048576:.3f} MiB；"
+                    f"合并字节 / 累计读取耗时：{sum(sizes) / 1048576 / (sum(durations) / 1000):.3f} MiB/s。"
+                    "并发情况下此值不是整批墙钟吞吐。"]
+    summary += ["", "## 已观测的 Layer 传输", "",
+                "覆盖整个日志窗口；可能包含重复 range，不能视为唯一数据量。未采集到事件不代表没有传输。", "",
+                "| 节点 | 读取路径 | 来源 | 状态 | range 数 | MiB | 累计操作耗时 ms | MiB/s（字节/累计耗时） |",
+                "| --- | --- | --- | --- | ---: | ---: | ---: | ---: |"]
+    for row in overlaybd_rows:
+        summary.append(f"| {row['node']} | {row['read_path']} | {row['source']} | {row['status']} | "
+                       f"{row['ranges']} | {row['bytes'] / 1048576:.3f} | {row['duration_ms']:.3f} | "
+                       f"{row['throughput_mib_s']:.3f} |")
+    summary += ["", "## 说明", "",
+                "准备阶段不计算 SHA-256；新运行在源 guest 写完数据后 sync 并清理 page cache，清理失败会使准备失败。"
+                "内存 workload 位于 tmpfs，清缓存不会删除该数据。本报告不验证内容哈希一致性。", "",
+                "旧日志重新汇总时不会补做缓存清理，应以 run-info.json 中准备记录为准。", "",
+                f"详细报告：`{output.name}`；时间线：`migration-timeline.log`；原始日志：`{log_dir.name}/`。"]
+    markdown_output = run_dir / "summary.md"
+    if markdown_output.resolve() != output.resolve():
+        markdown_output.write_text("\n".join(summary) + "\n", encoding="utf-8")
     return output
 
 
