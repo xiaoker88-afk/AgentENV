@@ -145,6 +145,8 @@ sandbox 归属时，仅采用节点级统计。
 
 ### 从已有模板创建测试沙箱
 
+目标缓存清理会重启 Runtime。脚本在创建测试沙箱前，最多等待 300 秒：要求 Gateway 的 `/nodes` 中目标状态为 ready，并且通过 Gateway 请求 `/nodes/{目标ID}` 成功访问目标 Runtime。systemd 的 active 不再作为 HTTP 已就绪的充分条件；超时会终止测试并保留错误与日志。目标缓存发现优先读取运行中 Server 的 `--config` / `--config=...` 参数，避免 systemd 中旧的 AENV_CONFIG_PATH 指向另一份配置。
+
 `--template-id` 和 `--image` 二选一。模板模式调用源 Runtime 的 `POST /sandboxes`，每次生成新的沙箱 ID，随后进行相同的数据准备、guest 缓存清理、迁移和读回。模板必须是源 Runtime 可解析的已提交快照 ID 或别名；它不是 OCI 镜像引用。不要使用已有运行沙箱的 ID。
 
 ```bash

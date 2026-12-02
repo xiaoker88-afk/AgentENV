@@ -17,6 +17,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections import defaultdict
 
@@ -185,7 +186,60 @@ def service_environment(target_ssh: str | None, unit: str) -> dict[str, str]:
         name, separator, value = item.partition("=")
         if separator:
             values[name] = value
+    # --config takes precedence over AENV_CONFIG_PATH in the server binary.
+    pid_result = run_command(host_command(
+        target_ssh, ["systemctl", "show", "--property=MainPID", "--value", unit]
+    ))
+    pid = pid_result.stdout.strip()
+    if pid_result.returncode != 0 or not pid.isdigit() or int(pid) <= 0:
+        raise TestFailure(f"cannot resolve running target service {unit!r} MainPID")
+    process = run_command(host_command(target_ssh, [
+        "python3", "-c",
+        "import pathlib,sys; sys.stdout.buffer.write(pathlib.Path('/proc',sys.argv[1],'cmdline').read_bytes())",
+        pid,
+    ]))
+    if process.returncode != 0:
+        raise TestFailure(f"cannot read running target service {unit!r} command line")
+    argv = process.stdout.split("\0")
+    for index, arg in enumerate(argv):
+        if arg == "--config" and index + 1 < len(argv):
+            values["AENV_CONFIG_PATH"] = argv[index + 1]
+        elif arg.startswith("--config="):
+            values["AENV_CONFIG_PATH"] = arg.split("=", 1)[1]
     return values
+
+
+def wait_for_target_ready(gateway: str, api_key: str, target_node: str,
+                          timeout: int = SERVICE_TRANSITION_TIMEOUT_SECONDS) -> None:
+    """Require scheduler readiness and a successful request to the target runtime."""
+    deadline = time.monotonic() + timeout
+    detail = "target has not reported ready"
+    while time.monotonic() < deadline:
+        remaining = max(1, min(5, int(deadline - time.monotonic())))
+        result = http_request("GET", f"{gateway.rstrip('/')}/nodes", api_key, timeout=remaining)
+        if result["ok"]:
+            try:
+                nodes = json.loads(result["response"])
+            except (ValueError, TypeError):
+                nodes = []
+            if isinstance(nodes, list) and any(
+                isinstance(node, dict) and node.get("id") == target_node
+                and node.get("status") == "ready" for node in nodes
+            ):
+                # Gateway resolves this node through Scheduler and forwards to its
+                # runtime API. Unlike systemd active, this proves HTTP is listening.
+                endpoint = urllib.parse.quote(target_node, safe="")
+                probe = http_request("GET", f"{gateway.rstrip('/')}/nodes/{endpoint}",
+                                     api_key, timeout=remaining)
+                if probe["ok"]:
+                    return
+                detail = f"target API HTTP {probe['http_status']}: {probe['response'][:300]}"
+            else:
+                detail = "Scheduler has not reported target ready"
+        else:
+            detail = f"node list HTTP {result['http_status']}: {result['response'][:300]}"
+        time.sleep(min(1, max(0, deadline - time.monotonic())))
+    raise TestFailure(f"target node {target_node!r} API/Scheduler not ready within {timeout}s: {detail}")
 
 
 DISCOVER_TARGET_CACHE_SCRIPT = r"""
@@ -1440,6 +1494,8 @@ def main() -> int:
 
         for label, (target, unit) in hosts.items():
             cursors[label] = journal_cursor(target, unit, label)
+        print("[prepare] waiting for target API and Scheduler readiness", flush=True)
+        wait_for_target_ready(args.gateway, api_key, args.target_node)
         for label in ("node-a", "node-b"):
             target, _ = hosts[label]
             ublk_offsets[label] = remote_file_size(target, args.ublk_log_path, f"{label} ublk log")

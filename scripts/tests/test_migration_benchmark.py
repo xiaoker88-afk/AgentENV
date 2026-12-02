@@ -424,6 +424,26 @@ class HttpTests(unittest.TestCase):
 
 
 class RunnerTests(unittest.TestCase):
+    def test_running_config_argument_overrides_stale_environment(self):
+        results = [subprocess.CompletedProcess([], 0, 'AENV_CONFIG_PATH=/old.toml', ''),
+                   subprocess.CompletedProcess([], 0, '123\n', ''),
+                   subprocess.CompletedProcess([], 0, 'server\0--config\0/etc/actual.toml\0', '')]
+        with mock.patch.object(bench, "run_command", side_effect=results):
+            self.assertEqual(bench.service_environment("root@b", "agentenv")["AENV_CONFIG_PATH"],
+                             "/etc/actual.toml")
+
+    def test_ready_scheduler_still_waits_for_runtime_api(self):
+        ready = {"ok": True, "response": '[{"id":"node-b","status":"ready"}]'}
+        refused = {"ok": False, "http_status": 502, "response": "connection refused"}
+        with mock.patch.object(bench, "http_request", side_effect=[ready, refused, ready, {"ok": True}]) as request, \
+                mock.patch.object(bench.time, "sleep"):
+            bench.wait_for_target_ready("http://gateway", "key", "node-b")
+        self.assertEqual(request.call_count, 4)
+
+    def test_target_readiness_timeout_is_explicit(self):
+        with self.assertRaisesRegex(bench.TestFailure, "API/Scheduler not ready"):
+            bench.wait_for_target_ready("http://gateway", "key", "node-b", timeout=0)
+
     def test_template_create_uses_warm_endpoint_and_inherited_resources(self):
         response = {"ok": True, "response": '{"sandboxID":"s1","templateID":"tpl1"}'}
         with mock.patch.object(bench, "http_request", return_value=response) as request:
@@ -688,6 +708,8 @@ store_dir = "{home}/custom-p2p"
                 with mock.patch.object(bench, "parse_args", return_value=args), mock.patch.dict(
                     os.environ, {"AENV_API_KEY": "do-not-persist-this"}
                 ), mock.patch.object(bench, "ensure_service_active"), mock.patch.object(
+                    bench, "wait_for_target_ready"
+                ), mock.patch.object(
                     bench, "clear_target_caches", return_value=[]
                 ) as cache_cleanup, mock.patch.object(
                     bench, "journal_cursor", side_effect=cursor
