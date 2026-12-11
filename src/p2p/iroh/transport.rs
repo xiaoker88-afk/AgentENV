@@ -406,16 +406,38 @@ impl IrohBlobsP2pTransport {
     // the returned stream. Download completion alone does not retain the blob.
     async fn download_blob(
         &self,
+        key: &str,
         request: GetRequest,
         providers: Vec<iroh::EndpointId>,
     ) -> Result<TempTag> {
         let tag = self.pin_blob(request.hash).await?;
+        // Downloader returns no wire byte counter. Observe validated store growth
+        // separately; this is NOT NIC traffic and concurrent overlapping requests
+        // can overlap in these observations.
+        let remote = self.store.remote();
+        let before = remote.local_for_request(request.clone()).await.ok();
+        let started = std::time::Instant::now();
         let operation = "download P2P artifact blob";
-        let download = self.downloader.download(request, providers);
-        tokio::time::timeout(self.fetch_timeout, download)
+        let download = self.downloader.download(request.clone(), providers);
+        let result = tokio::time::timeout(self.fetch_timeout, download)
             .await
-            .map_err(|_| Error::Timeout { operation })?
-            .map_err(|err| Error::internal_message(operation, err))?;
+            .map_err(|_| Error::Timeout { operation })
+            .and_then(|result| result.map_err(|err| Error::internal_message(operation, err)));
+        let elapsed = started.elapsed();
+        let after = remote.local_for_request(request).await.ok();
+        let bytes = before
+            .zip(after)
+            .map(|(before, after)| after.local_bytes().saturating_sub(before.local_bytes()));
+        crate::p2p::acquire::record(
+            IROH_BACKEND_ID,
+            key,
+            "blob_download",
+            elapsed,
+            result.is_ok(),
+            bytes,
+            "store_growth",
+        );
+        result?;
         Ok(tag)
     }
 
@@ -531,7 +553,7 @@ impl P2pTransport for IrohBlobsP2pTransport {
 
         // Download into the local FsStore first, then export to the caller's destination.
         let _tag = self
-            .download_blob(GetRequest::blob(blob_hash), providers)
+            .download_blob(&descriptor.key, GetRequest::blob(blob_hash), providers)
             .await?;
         if options.advertise {
             self.try_advertise_fetched_blob(descriptor, blob_hash).await;
@@ -568,7 +590,7 @@ impl P2pTransport for IrohBlobsP2pTransport {
         // first, matching file fetch semantics and allowing this node to serve
         // the artifact to later peers.
         let _tag = self
-            .download_blob(GetRequest::blob(blob_hash), providers)
+            .download_blob(&descriptor.key, GetRequest::blob(blob_hash), providers)
             .await?;
         if options.advertise {
             self.try_advertise_fetched_blob(descriptor, blob_hash).await;
@@ -623,7 +645,11 @@ impl P2pTransport for IrohBlobsP2pTransport {
         let ranges = ChunkRanges::bytes(range.clone());
         let download_started = std::time::Instant::now();
         let downloaded = self
-            .download_blob(GetRequest::blob_ranges(blob_hash, ranges), providers)
+            .download_blob(
+                &descriptor.key,
+                GetRequest::blob_ranges(blob_hash, ranges),
+                providers,
+            )
             .await;
         trace!(key = %descriptor.key, offset, bytes = len,
             stage = "iroh_range_download", status = if downloaded.is_ok() { "ok" } else { "error" },
@@ -1329,7 +1355,7 @@ mod tests {
         };
 
         let tag = consumer
-            .download_blob(GetRequest::blob(blob_hash), providers)
+            .download_blob("test", GetRequest::blob(blob_hash), providers)
             .await?;
         // Force the precise gap between download completion and export/read.
         // A fresh GC pass clears iroh's protection from previous writes.

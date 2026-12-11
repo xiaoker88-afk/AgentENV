@@ -595,12 +595,30 @@ impl UrmaP2pTransport {
                     )
                     .await
                 {
+                    crate::p2p::acquire::record(
+                        URMA_BACKEND_ID,
+                        &key,
+                        "read_window",
+                        read_start.elapsed(),
+                        false,
+                        None,
+                        "read_completed",
+                    );
                     status = "error";
                     record_stream(status, streamed, stream_start);
                     let _ = tx.send(Err(err)).await;
                     break;
                 }
                 read_timer.finish();
+                crate::p2p::acquire::record(
+                    URMA_BACKEND_ID,
+                    &key,
+                    "read_window",
+                    read_start.elapsed(),
+                    true,
+                    Some(chunk_len),
+                    "read_completed",
+                );
                 crate::p2p::obs::record_read_window(
                     URMA_BACKEND_ID,
                     chunk_len,

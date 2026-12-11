@@ -768,5 +768,72 @@ store_dir = "{home}/custom-p2p"
             self.assertIn("no migration stage events", text)
 
 
+class AcquisitionTests(unittest.TestCase):
+    def event(self, **overrides):
+        return {"kind": "p2p_acquire", "schema": "agentenv.p2p-acquire.v1",
+                "node": "node-b", "backend": "urma", "key": "snapshot/v1/artifacts/snap1/vm_state.bin",
+                "operation": "read_window", "status": "ok", "bytes": 1048576,
+                "byte_basis": "read_completed", "duration_ms": 10, **overrides}
+
+    def test_concurrent_operations_sum_not_average_and_failures_separate(self):
+        events = [self.event(), self.event(), self.event(status="error", bytes=None),
+                  self.event(node="node-a")]
+        rows = bench.acquisition_statistics(events, info())
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["bytes"], 2097152)
+        self.assertEqual(rows[0]["success_duration_ms"], 20)
+        self.assertEqual(rows[0]["duration_ms"], 30)
+        self.assertEqual(rows[0]["errors"], 1)
+
+    def test_shared_key_is_counted_once_and_unlinked_is_explicit(self):
+        events = [self.event(kind="mapping", snapshot_id="snap1", key="layer/shared"),
+                  self.event(kind="mapping", snapshot_id="snap2", key="layer/shared"),
+                  self.event(key="layer/shared"), self.event(key="layer/unrelated")]
+        run = info()
+        run["migrations"].append({"sandbox_id": "s2", "response": {"snapshotID": "snap2"}})
+        rows = bench.acquisition_statistics(events, run)
+        self.assertEqual(sum(row["bytes"] for row in rows), 2097152)
+        self.assertEqual({row["category"] for row in rows}, {"Layer", "未关联本轮Artifact"})
+
+    def test_iroh_zero_growth_and_unknown_are_not_invented_bytes(self):
+        events = [self.event(backend="iroh", byte_basis="store_growth", bytes=0),
+                  self.event(backend="iroh", byte_basis="store_growth", bytes=None)]
+        row = bench.acquisition_statistics(events, info())[0]
+        self.assertEqual(row["bytes"], 0)
+        self.assertEqual(row["successes"], 2)
+        self.assertEqual(row["unknown_bytes"], 1)
+        self.assertIn("FsStore新增验证字节观测", "\n".join(bench.acquisition_summary(events, info())))
+
+    def test_parser_accepts_journal_byte_array_and_rejects_bad_metric(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory) / "node-b.log"
+            message = "AENV_P2P_ACQUIRE " + json.dumps(self.event())
+            bad = "AENV_P2P_ACQUIRE " + json.dumps(self.event(duration_ms=-1))
+            path.write_text(json.dumps({"MESSAGE": list(message.encode())}) + "\n" + bad)
+            events, _, counts = bench.read_events([path])
+            self.assertEqual(len(events), 1)
+            self.assertEqual(events[0]["kind"], "p2p_acquire")
+            self.assertEqual(counts["parse_errors"], 1)
+
+    def test_old_logs_report_missing_not_zero(self):
+        self.assertIn("未采集到新埋点，不代表零传输", "\n".join(bench.acquisition_summary([], info())))
+
+    def test_final_reports_contain_only_aggregate_acquisition_results(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            (root / "logs").mkdir()
+            (root / "run-info.json").write_text(json.dumps(info()))
+            records = [marker(), "AENV_P2P_ACQUIRE " + json.dumps(self.event()),
+                       "AENV_P2P_ACQUIRE " + json.dumps(self.event())]
+            (root / "logs" / "node-b.log").write_text("\n".join(records))
+            report = bench.summarize_run(root)
+            for path in (report, root / "summary.md"):
+                text = path.read_text()
+                self.assertIn("窗口合计", text)
+                self.assertIn("2.000", text)
+                self.assertIn("20.000", text)
+                self.assertNotIn("AENV_P2P_ACQUIRE", text)
+
+
 if __name__ == "__main__":
     unittest.main()

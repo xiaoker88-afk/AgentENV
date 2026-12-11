@@ -711,3 +711,24 @@ migration_total
 - 失败案例：超时、P2P miss、OSS fallback、Jetty/import 错误。
 
 不要只用一轮结果得出 URMA/Iroh 性能结论，也不要把 `scp` 或 `perftest` 带宽等同于完整沙箱迁移吞吐。
+
+## 16. P2P 获取累计统计
+
+更新两节点的 `server` 和运行测试的 `scripts/run-migration-test.py`，不需要为此更新 Gateway、Scheduler 或 `uvm-ublk-daemon`。
+保留 INFO 级别日志，例如 `RUST_LOG=info,agentenv::p2p=info`；若使用仅 WARN 级别，新统计无法采集。
+新埋点为 `AENV_P2P_ACQUIRE`，只保留在原始日志，`summary.md` 与 `migration-summary.log` 仅输出累计结果表。
+
+- 统计目标端 `node-b` 日志窗口中的成功/失败次数、成功字节数、字节未知次数、成功操作累计耗时和全部操作累计耗时。
+- 范围包含迁移、迁移后读回和1秒收尾，不是单独的迁移接口网络流量。固定文件、Layer 和未关联本轮的 Artifact 分开列出，并给出窗口合计。
+- 多并发操作的字节和耗时直接相加；共享 Layer 不按引用它的沙箱数重复展开，实际发生的重复读取仍累计。
+- URMA 在成功完成的 READ 窗口计字节，时间覆盖连接/导入及 READ 完成等待，不含 Buffer 租赁、复制和 HTTP 交付。一个失败窗口内的部分成功 READ 不计入成功字节数。
+- Iroh Downloader 不公开实际下载字节统计，因此记录下载前后 FsStore 验证数据增量；完全命中缓存可能为0，统计查询失败显示未知。并发重叠请求可能重复观测同一增量，不能将其等同实际跨网字节数。额外 Store 查询也有观测开销，但不计入 Downloader 耗时。
+- Iroh 耗时覆盖 Downloader 执行（含校验和本地存储），不包含后续导出和 HTTP 交付。不能把两后端计时叫作同口径的“纯网络时间”。
+- 不覆盖 OSS 流量、协议开销及所有重试重复字节，也不计算网卡带宽。进程被终止、未完成或取消且没有完成事件的操作无法完整统计。
+- 旧日志重新汇总只显示“未采集到新埋点”，不会补造字节数或零值。
+
+已有新版本原始日志可重新汇总：
+
+```bash
+python3 scripts/run-migration-test.py --summarize /实际测试目录
+```

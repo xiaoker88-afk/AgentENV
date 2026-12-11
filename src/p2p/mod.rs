@@ -1,3 +1,4 @@
+mod acquire;
 mod config;
 mod composite;
 mod discovery;

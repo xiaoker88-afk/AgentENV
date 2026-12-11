@@ -846,6 +846,25 @@ def read_events(log_paths: list[pathlib.Path]) -> tuple[list[dict], list[str], d
                             raise ValueError("invalid duration_ms")
                         events.append(event)
                         continue
+                    if "AENV_P2P_ACQUIRE " in message:
+                        event = json.JSONDecoder().raw_decode(
+                            message.split("AENV_P2P_ACQUIRE ", 1)[1].strip()
+                        )[0]
+                        if not isinstance(event, dict):
+                            raise ValueError("invalid P2P acquisition object")
+                        if event.get("schema") != "agentenv.p2p-acquire.v1":
+                            continue
+                        duration = float(event["duration_ms"])
+                        size = event.get("bytes")
+                        if (not math.isfinite(duration) or duration < 0
+                                or (size is not None and (not isinstance(size, int) or size < 0))
+                                or event.get("status") not in ("ok", "error")
+                                or event.get("backend") not in ("urma", "iroh")
+                                or not isinstance(event.get("key"), str)):
+                            raise ValueError("invalid P2P acquisition record")
+                        events.append({**event, "node": node, "kind": "p2p_acquire",
+                                       "duration_ms": duration})
+                        continue
                     if "snapshot P2P artifact publication started" in message:
                         events.append({**fields, "node": node, "kind": "mapping"})
                         continue
@@ -1009,6 +1028,76 @@ def correlate_events(events: list[dict], run_info: dict) -> tuple[list[dict], li
     return pipeline, timings, unlinked
 
 
+def acquisition_statistics(events: list[dict], run_info: dict) -> list[dict]:
+    """Count receiver operations once, never fan out shared keys per sandbox.
+
+    This intentionally covers the target collection window, including background
+    work and the drain interval. It is not a per-sandbox or NIC traffic counter.
+    """
+    pipeline, _, _ = correlate_events(events, run_info)
+    snapshots = {event.get("snapshot_id") for event in pipeline if event.get("snapshot_id")}
+    for result in run_info.get("migrations", []):
+        response = result.get("response", {})
+        try:
+            response = json.loads(response) if isinstance(response, str) else response
+            if isinstance(response, dict) and response.get("snapshotID"):
+                snapshots.add(response["snapshotID"])
+        except ValueError:
+            pass
+    keys = {event.get("key") for event in events
+            if event["kind"] == "mapping" and event.get("snapshot_id") in snapshots}
+    grouped = {}
+    for event in events:
+        if event["kind"] != "p2p_acquire" or event["node"] != "node-b":
+            continue
+        key = event["key"]
+        match = SNAPSHOT_KEY.match(key)
+        linked = (match is not None and match[1] in snapshots) or key in keys
+        category = ("固定文件" if match else "Layer") if linked else "未关联本轮Artifact"
+        identity = (event["backend"], event["byte_basis"], category)
+        row = grouped.setdefault(identity, {
+            "backend": identity[0], "byte_basis": identity[1], "category": category,
+            "operations": 0, "successes": 0, "errors": 0, "bytes": 0,
+            "unknown_bytes": 0, "duration_ms": 0.0, "success_duration_ms": 0.0,
+        })
+        row["operations"] += 1
+        row["duration_ms"] += event["duration_ms"]
+        if event["status"] == "ok":
+            row["successes"] += 1
+            row["success_duration_ms"] += event["duration_ms"]
+            if event.get("bytes") is None:
+                row["unknown_bytes"] += 1
+            else:
+                row["bytes"] += event["bytes"]
+        else:
+            row["errors"] += 1
+    return [grouped[key] for key in sorted(grouped)]
+
+
+def acquisition_summary(events: list[dict], run_info: dict) -> list[str]:
+    rows = acquisition_statistics(events, run_info)
+    for backend, basis in sorted({(row["backend"], row["byte_basis"]) for row in rows}):
+        samples = [row for row in rows if row["backend"] == backend and row["byte_basis"] == basis]
+        rows.append({"backend": backend, "byte_basis": basis, "category": "窗口合计",
+                     **{name: sum(row[name] for row in samples) for name in (
+                         "successes", "errors", "bytes", "unknown_bytes",
+                         "success_duration_ms", "duration_ms")}})
+    lines = ["## 目标端 P2P 获取累计结果", "",
+             "范围：本轮目标端日志窗口（迁移、迁移后读回及1秒收尾）；共享Artifact不按沙箱重复展开，实际重复操作仍累加。未关联记录单列，不冒充本轮迁移流量。", "",
+             "| 后端 | 数据类别 | 字节口径 | 成功/失败次数 | 成功字节合计 MiB | 字节未知的成功次数 | 成功操作累计 ms | 全部操作累计 ms |",
+             "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |"]
+    for row in rows:
+        basis = {"read_completed": "完成READ有效载荷", "store_growth": "FsStore新增验证字节观测"}.get(row["byte_basis"], row["byte_basis"])
+        lines.append(f"| {row['backend']} | {row['category']} | {basis} | "
+                     f"{row['successes']}/{row['errors']} | {row['bytes'] / 1048576:.3f} | "
+                     f"{row['unknown_bytes']} | {row['success_duration_ms']:.3f} | {row['duration_ms']:.3f} |")
+    if not rows:
+        lines.append("| — | 未采集到新埋点，不代表零传输 | — | — | — | — | — | — |")
+    lines += ["", "URMA耗时包含连接/导入及READ完成等待，不含Buffer租赁和后续HTTP交付；Iroh耗时为Downloader执行（含校验/存储，不含后续导出）。并发耗时是操作加和，不是墙钟或纯网络时间。",
+              "Iroh字节是下载前后FsStore验证数据增量，不是网卡字节；缓存命中可为0，重叠并发请求可能重复观测同一增量。本地直接命中不产生远端获取记录。失败的部分传输、重试重复字节和协议开销未完整计量，不能据此计算真实网络带宽。"]
+    return lines
+
+
 def stage_statistics(events: list[dict]) -> list[dict]:
     grouped: dict[tuple, list[dict]] = defaultdict(list)
     for event in events:
@@ -1094,6 +1183,7 @@ def summarize_run(
     if not logs:
         raise TestFailure(f"no journal logs found in {log_dir}")
     events, warnings, counts = read_events(logs)
+    acquisition_lines = acquisition_summary(events, run_info)
     pipeline, timings, unlinked = correlate_events(events, run_info)
     detected = next(iter(counts["transports"])) if len(counts["transports"]) == 1 else "unknown"
     transport = (
@@ -1105,6 +1195,7 @@ def summarize_run(
         "AgentENV migration report v2 (milliseconds)",
         f"run={run_dir.name} transport={transport}",
     ]
+    lines.extend(["", *acquisition_lines, ""])
     for field in (
         "status",
         "started_at",
@@ -1317,7 +1408,7 @@ def summarize_run(
                f"并发数：{run_info.get('concurrency', 'unknown')}。", "",
                f"创建来源：`{run_info.get('template_id') or run_info.get('image') or 'unknown'}`；"
                f"资源：`{json.dumps(run_info.get('sandbox_resources', {}), ensure_ascii=False)}`。", "",
-               "## 阶段时延", "",
+               *acquisition_lines, "", "## 阶段时延", "",
                "单位 ms；缺失阶段不补零。父子阶段及并行阶段不能直接相加。", "",
                "| 节点 | 阶段 | 来源 / 状态 | 样本数 | 平均 | P50 | P95 | 最小 | 最大 |",
                "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |"]
