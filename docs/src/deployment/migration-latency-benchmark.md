@@ -746,6 +746,8 @@ Environment=AENV_P2P_COMPLETE_SNAPSHOT=1
 执行 `sudo systemctl daemon-reload`、`sudo systemctl restart agentenv`。
 A 不需要设置 `AENV_LAYER_P2P_ONLY`：A 必须允许从 S3 补齐历史层。
 B 保留下面的 `AENV_LAYER_P2P_ONLY=1`，并使用带严格模式的 daemon。
+修复 External/S3 层识别和发布后校验的版本需要替换 A 的 server；
+严格模式负缓存修复位于 HTTP facade，需要同时替换 B 的 server 并重启。
 
 源端在 S3 commit 后、快照接口返回前，枚举 committed rootfs、memory、
 attached-drive 和 volume 的托管 Layer，按 digest 去重；已在本节点发布的
@@ -754,6 +756,10 @@ attached-drive 和 volume 的托管 Layer，按 digest 去重；已在本节点�
 staging 在发布完成后释放，不会成为新的持久化目录。
 新层原有的 S3 上传与 P2P 准备并行流程不变。历史层补齐是额外的提交后准备，
 计入源端快照时延，报告单列其耗时和 S3 下载逻辑字节。
+完整链检查也包含标记为 External、但实际 URL 指向当前仓库 managed-layers
+目录的历史层；不同 bucket/prefix 的 OSS 引用会报错，不会被重定向到当前仓库。
+全部发布结束后再次检查必需 Artifact 是否仍在本节点可查；若 Segment 容量
+不足导致层被淘汰，则报告缺失 key，不再返回成功。B 严格模式不复用负缓存。
 
 任一必需 Artifact 发布或历史层补齐失败，快照接口返回错误，Gateway 不会
 继续删除源沙箱。S3 中已经提交的快照可能保留，不自动回滚删除持久化数据。

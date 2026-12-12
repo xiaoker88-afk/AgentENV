@@ -31,7 +31,10 @@ fn complete_p2p_snapshot() -> bool {
     std::env::var("AENV_P2P_COMPLETE_SNAPSHOT").as_deref() == Ok("1")
 }
 
-fn committed_managed_layers(committed: &crate::snapshot::CommittedSnapshot) -> Vec<ManagedLayer> {
+fn committed_managed_layers(
+    committed: &crate::snapshot::CommittedSnapshot,
+    managed_repo: Option<&str>,
+) -> anyhow::Result<Vec<ManagedLayer>> {
     let mut layers = committed.memory_layers.clone();
     let references = committed
         .rootfs_layers
@@ -46,13 +49,47 @@ fn committed_managed_layers(committed: &crate::snapshot::CommittedSnapshot) -> V
                 .iter()
                 .flat_map(|volume| volume.layers.iter()),
         );
-    layers.extend(references.filter_map(|layer| match layer {
-        OverlaybdLayerRef::Managed(layer) => Some(layer.clone()),
-        OverlaybdLayerRef::External(_) => None,
-    }));
+    for reference in references {
+        match reference {
+            OverlaybdLayerRef::Managed(layer) => layers.push(layer.clone()),
+            OverlaybdLayerRef::External(layer) => {
+                // External describes ownership, not the transport protocol.
+                // Captured inherited rootfs lowers may point at our own S3
+                // managed-layers directory while remaining External records.
+                let is_oss = layer.repo_blob_url.starts_with("s3://")
+                    || layer.repo_blob_url.starts_with("oss://");
+                if !is_oss {
+                    continue;
+                }
+                let canonical = |url: &str| {
+                    url.trim_end_matches('/')
+                        .strip_prefix("oss://")
+                        .map(|path| format!("s3://{path}"))
+                        .unwrap_or_else(|| url.trim_end_matches('/').to_owned())
+                };
+                anyhow::ensure!(managed_repo.is_some_and(|repo| canonical(repo) == canonical(&layer.repo_blob_url)),
+                    "complete P2P snapshot cannot materialize External OSS layer {} from a different repository", layer.digest);
+                layers.push(ManagedLayer {
+                    digest: layer.digest.clone(),
+                    size: layer.size,
+                    uuid: None,
+                });
+            }
+        }
+    }
+    let mut sizes = std::collections::HashMap::new();
+    for layer in &layers {
+        if let Some(previous) = sizes.insert(&layer.digest, layer.size) {
+            anyhow::ensure!(
+                previous == layer.size,
+                "conflicting sizes for P2P layer {}",
+                layer.digest
+            );
+        }
+    }
     let mut seen = HashSet::new();
     layers.retain(|layer| seen.insert(layer.digest.clone()));
-    layers
+    Ok(layers)
 }
 
 fn managed_layer_uuids(layers: &[OverlaybdLayerRef]) -> HashSet<String> {
@@ -459,6 +496,16 @@ impl SnapshotManager {
         } else {
             None
         };
+        let required_layers = if strict {
+            committed_managed_layers(
+                committed,
+                self.repository
+                    .p2p_managed_layers_repo_blob_url()
+                    .as_deref(),
+            )?
+        } else {
+            Vec::new()
+        };
         if let Some(staging) = complete_layers.as_ref() {
             let started = Instant::now();
             let mut downloaded_bytes = 0u64;
@@ -491,7 +538,7 @@ impl SnapshotManager {
                 }
             }
             let completion: anyhow::Result<()> = async {
-                for (index, layer) in committed_managed_layers(committed).into_iter().enumerate() {
+                for (index, layer) in required_layers.iter().cloned().enumerate() {
                     let artifact_key = crate::overlaybd::layer_key_from_digest(&layer.digest);
                     if keys.contains(&artifact_key) {
                         continue;
@@ -553,6 +600,15 @@ impl SnapshotManager {
         }
 
         // Preserve best-effort publication unless complete mode was requested.
+        let mut verify_keys = artifacts
+            .iter()
+            .map(|artifact| artifact.key.clone())
+            .collect::<HashSet<_>>();
+        verify_keys.extend(
+            required_layers
+                .iter()
+                .map(|layer| crate::overlaybd::layer_key_from_digest(&layer.digest)),
+        );
         let publications = artifacts
             .into_iter()
             .map(|artifact| {
@@ -594,6 +650,14 @@ impl SnapshotManager {
         }
         while let Some(result) = pending.next().await {
             result?;
+        }
+        if strict {
+            for key in verify_keys {
+                let descriptor = transport.lookup(&key).await?;
+                anyhow::ensure!(descriptor.is_some_and(|descriptor|
+                    descriptor.key == key && descriptor.providers.iter().any(|provider| provider.is_local())),
+                    "complete P2P snapshot verification failed: required local artifact {key} is not published (check segment capacity and eviction)");
+            }
         }
         Ok(())
     }
@@ -756,9 +820,46 @@ mod tests {
         committed.memory_layers = vec![a.clone()];
         committed.rootfs_layers =
             vec![OverlaybdLayerRef::Managed(a), OverlaybdLayerRef::Managed(b)];
-        let layers = committed_managed_layers(&committed);
+        let layers = committed_managed_layers(&committed, None).unwrap();
         assert_eq!(layers.len(), 2);
         assert_eq!(layers.iter().map(|layer| layer.size).sum::<u64>(), 30);
+        committed.memory_layers.push(ManagedLayer {
+            digest: "sha256:a".into(),
+            size: 11,
+            uuid: None,
+        });
+        assert!(committed_managed_layers(&committed, None).is_err());
+    }
+
+    #[test]
+    fn complete_layers_include_external_oss_but_never_remap_other_sources() {
+        let repo = "s3://snapshots/bench/managed-layers";
+        let mut committed = crate::snapshot::CommittedSnapshot::mock();
+        let external = |digest: &str, url: &str| {
+            OverlaybdLayerRef::External(crate::snapshot::ExternalLayer {
+                digest: digest.into(),
+                size: 42,
+                repo_blob_url: url.into(),
+            })
+        };
+        committed.rootfs_layers = vec![
+            external("sha256:root-0", repo),
+            external("sha256:root-1", "oss://snapshots/bench/managed-layers/"),
+            external("sha256:registry", "https://registry.example/v2/image/blobs"),
+        ];
+        let layers = committed_managed_layers(&committed, Some(repo)).unwrap();
+        assert_eq!(layers.len(), 2);
+        assert_eq!(layers[0].digest, "sha256:root-0");
+        assert_eq!(layers[1].digest, "sha256:root-1");
+        assert!(committed_managed_layers(&committed, None).is_err());
+        for wrong in [
+            "s3://other/bench/managed-layers",
+            "s3://snapshots/other/managed-layers",
+            "s3://snapshots/bench/managed-layers-suffix",
+        ] {
+            committed.rootfs_layers = vec![external("sha256:wrong", wrong)];
+            assert!(committed_managed_layers(&committed, Some(repo)).is_err());
+        }
     }
 
     #[tokio::test]
@@ -766,6 +867,9 @@ mod tests {
         let workspace = TempDir::new().unwrap();
         let mut manager = test_manager(workspace.path());
         let transport = Arc::new(MockTransport::default());
+        transport
+            .retain_published_descriptors
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         manager.p2p_transport = Some(transport.clone());
         let (rootfs, _, manifest) =
             write_mock_built_artifacts(&workspace.path().join("artifacts")).unwrap();
@@ -816,6 +920,7 @@ mod tests {
             b"corrupted!",
         )
         .unwrap();
+        transport.descriptors.write().await.clear();
         assert!(manager
             .publish_p2p_artifacts(&publication, &manifest, Vec::new(), true)
             .await
@@ -859,6 +964,13 @@ mod tests {
             0
         );
         publication.record.committed = Some(crate::snapshot::CommittedSnapshot::mock());
+        // A transport that returns Ok from publish but exposes no descriptor
+        // must not let strict snapshot publication report success.
+        let error = manager
+            .publish_p2p_artifacts(&publication, &manifest, Vec::new(), true)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("verification failed"));
         transport
             .fail_publish
             .store(true, std::sync::atomic::Ordering::Relaxed);

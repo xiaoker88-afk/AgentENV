@@ -237,6 +237,9 @@ fn fallback_to_object_storage_would_mix_sources(
 
 #[async_trait]
 impl SnapshotRepository for OssSnapshotRepository {
+    fn p2p_managed_layers_repo_blob_url(&self) -> Option<String> {
+        Some(self.client.managed_layers_repo_blob_url())
+    }
     async fn materialize_p2p_layer(
         &self,
         digest: &str,

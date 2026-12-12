@@ -31,6 +31,8 @@ pub struct MockTransport {
     pub blobs: RwLock<HashMap<P2pArtifactKey, Bytes>>,
     /// When true, `publish` returns an error.
     pub fail_publish: AtomicBool,
+    /// Opt-in catalog retention for tests that verify publication visibility.
+    pub retain_published_descriptors: AtomicBool,
     /// When true, `lookup_with_hints` returns an error.
     pub fail_lookup: AtomicBool,
     /// When true, `fetch_byte_range` returns an error after the first chunk.
@@ -57,6 +59,7 @@ impl Default for MockTransport {
             descriptors: RwLock::new(HashMap::new()),
             blobs: RwLock::new(HashMap::new()),
             fail_publish: AtomicBool::new(false),
+            retain_published_descriptors: AtomicBool::new(false),
             fail_lookup: AtomicBool::new(false),
             fail_fetch_range_stream_after_first_chunk: AtomicBool::new(false),
             lookup_count: AtomicUsize::new(0),
@@ -148,7 +151,17 @@ impl P2pTransport for MockTransport {
         if self.fail_publish.load(Ordering::Relaxed) {
             return Err(Error::internal_message("mock", "publish disabled"));
         }
-        let _ = request;
+        if self.retain_published_descriptors.load(Ordering::Relaxed) {
+            self.descriptors.write().await.insert(
+                request.key.clone(),
+                P2pArtifactDescriptor {
+                    key: request.key.clone(),
+                    providers: vec![super::types::P2pArtifactProvider::Local],
+                    backend_locator: Some("mock-local".into()),
+                    metadata: request.metadata.clone(),
+                },
+            );
+        }
         Ok(())
     }
 

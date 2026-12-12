@@ -39,6 +39,11 @@ impl OverlaybdP2pRuntime {
                 .publishable_roots(),
             ..Default::default()
         };
+        // A strict consumer must retry misses rather than reuse a negative
+        // answer recorded before the source finished publishing its layer chain.
+        if std::env::var("AENV_LAYER_P2P_ONLY").as_deref() == Ok("1") {
+            facade_config.descriptor_miss_cache_ttl = Duration::ZERO;
+        }
         facade_config.lookup_timeout =
             Duration::from_millis(overlaybd_config.p2p_lookup_timeout_ms);
         facade_config.fetch_range_timeout =

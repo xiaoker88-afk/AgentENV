@@ -153,6 +153,10 @@ impl SnapshotListFilter {
 /// - shared artifact imports should use atomic protocols so concurrent writers do not expose
 ///   half-written managed layers
 pub trait SnapshotRepository: Send + Sync {
+    /// Canonical repository URL for managed Layer bytes, if supported.
+    fn p2p_managed_layers_repo_blob_url(&self) -> Option<String> {
+        None
+    }
     /// Materialize exact committed managed-layer bytes for strict P2P publication.
     async fn materialize_p2p_layer(
         &self,

@@ -19,6 +19,27 @@ struct CachedDescriptor {
     descriptor: Option<P2pArtifactDescriptor>,
 }
 
+#[cfg(test)]
+mod strict_cache_tests {
+    use super::*;
+
+    #[test]
+    fn zero_miss_ttl_never_reuses_a_negative_descriptor() {
+        let cache = DescriptorCache::new(Duration::from_secs(60), Duration::ZERO, 16);
+        let key = "newly-published-layer".to_owned();
+        cache.insert(key.clone(), None);
+        assert!(cache.get(&key).is_none());
+        let descriptor = P2pArtifactDescriptor {
+            key: key.clone(),
+            providers: Vec::new(),
+            backend_locator: None,
+            metadata: serde_json::Value::Null,
+        };
+        cache.insert(key.clone(), Some(descriptor.clone()));
+        assert_eq!(cache.get(&key), Some(Some(descriptor)));
+    }
+}
+
 impl DescriptorCache {
     pub(super) fn new(hit_ttl: Duration, miss_ttl: Duration, max_entries: usize) -> Self {
         Self {
@@ -36,7 +57,7 @@ impl DescriptorCache {
         } else {
             self.miss_ttl
         };
-        if cached.inserted_at.elapsed() <= ttl {
+        if !ttl.is_zero() && cached.inserted_at.elapsed() <= ttl {
             return Some(cached.descriptor.clone());
         }
         drop(cached);
