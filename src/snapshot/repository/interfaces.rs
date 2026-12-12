@@ -153,6 +153,16 @@ impl SnapshotListFilter {
 /// - shared artifact imports should use atomic protocols so concurrent writers do not expose
 ///   half-written managed layers
 pub trait SnapshotRepository: Send + Sync {
+    /// Materialize exact committed managed-layer bytes for strict P2P publication.
+    async fn materialize_p2p_layer(
+        &self,
+        _digest: &str,
+        _destination: &Path,
+    ) -> RepositoryResult<()> {
+        Err(RepositoryError::Unsupported {
+            feature: "complete snapshot P2P layer materialization".into(),
+        })
+    }
     /// Creates a durable template snapshot record before build artifacts exist.
     ///
     /// Backends should reject records that already contain a committed artifact payload and should

@@ -53,6 +53,19 @@ def info():
 
 
 class ReportTests(unittest.TestCase):
+    def test_complete_layers_download_is_separate_from_target_oss(self):
+        self.log("gateway", marker())
+        self.log("node-a", marker(
+            stage="snapshot_p2p_complete_layers", size_bytes=1048576,
+            source="oss", duration_ms=25,
+        ))
+        (self.root / "run-info.json").write_text(json.dumps(info()))
+        bench.summarize_run(self.root)
+        for name in ("migration-summary.log", "summary.md"):
+            text = (self.root / name).read_text()
+            self.assertIn("S3下载 1.000 MiB", text)
+            self.assertIn("累计耗时 25.000 ms", text)
+
     def test_oss_layer_reads_are_counted_only_on_target(self):
         record = "AENV_OSS_LAYER_READ " + json.dumps({
             "schema": "agentenv.oss-layer-read.v1", "bytes": 1048576,

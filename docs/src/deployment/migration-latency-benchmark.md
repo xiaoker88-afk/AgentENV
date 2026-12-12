@@ -734,6 +734,32 @@ python3 scripts/run-migration-test.py --summarize /实际测试目录
 ```
 # 严格 P2P Layer 测试（可选）
 
+## 发布前补齐完整托管层链
+
+源端还需更新 `server`。在 A 执行 `sudo systemctl edit agentenv`，加入：
+
+```ini
+[Service]
+Environment=AENV_P2P_COMPLETE_SNAPSHOT=1
+```
+
+执行 `sudo systemctl daemon-reload`、`sudo systemctl restart agentenv`。
+A 不需要设置 `AENV_LAYER_P2P_ONLY`：A 必须允许从 S3 补齐历史层。
+B 保留下面的 `AENV_LAYER_P2P_ONLY=1`，并使用带严格模式的 daemon。
+
+源端在 S3 commit 后、快照接口返回前，枚举 committed rootfs、memory、
+attached-drive 和 volume 的托管 Layer，按 digest 去重；已在本节点发布的
+历史层复用，其他历史层优先复制并校验本地完整文件，缺失则从仓库下载到
+临时 staging 并校验大小和 SHA-256，然后按 Copy 模式发布。
+staging 在发布完成后释放，不会成为新的持久化目录。
+新层原有的 S3 上传与 P2P 准备并行流程不变。历史层补齐是额外的提交后准备，
+计入源端快照时延，报告单列其耗时和 S3 下载逻辑字节。
+
+任一必需 Artifact 发布或历史层补齐失败，快照接口返回错误，Gateway 不会
+继续删除源沙箱。S3 中已经提交的快照可能保留，不自动回滚删除持久化数据。
+该开关默认关闭，普通发布仍保持 best-effort；不改变 External Registry 层路由，
+也不承诺阻止发布后因 GC、进程退出等造成的可用性变化。
+
 重新编译并替换目标节点的 `uvm-ublk-daemon` 后，可在目标节点执行
 `sudo systemctl edit agentenv`，加入：
 

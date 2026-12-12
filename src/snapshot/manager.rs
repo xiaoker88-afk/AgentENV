@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use anyhow::Context;
-use futures::{stream, StreamExt};
+use futures::{stream, FutureExt, StreamExt};
 use tracing::{info, warn};
 
 use super::p2p::SnapshotP2pArtifact;
@@ -26,6 +26,34 @@ use crate::snapshot::{
 
 /// Concurrency limit for publishing snapshot artifacts to P2P after commit.
 const SNAPSHOT_P2P_PUBLISH_CONCURRENCY: usize = 8;
+
+fn complete_p2p_snapshot() -> bool {
+    std::env::var("AENV_P2P_COMPLETE_SNAPSHOT").as_deref() == Ok("1")
+}
+
+fn committed_managed_layers(committed: &crate::snapshot::CommittedSnapshot) -> Vec<ManagedLayer> {
+    let mut layers = committed.memory_layers.clone();
+    let references = committed
+        .rootfs_layers
+        .iter()
+        .chain(committed.attached_drives.iter().flat_map(|drive| {
+            let crate::snapshot::CommittedAttachedDrive::Overlaybd { layers, .. } = drive;
+            layers.iter()
+        }))
+        .chain(
+            committed
+                .volume_snapshots
+                .iter()
+                .flat_map(|volume| volume.layers.iter()),
+        );
+    layers.extend(references.filter_map(|layer| match layer {
+        OverlaybdLayerRef::Managed(layer) => Some(layer.clone()),
+        OverlaybdLayerRef::External(_) => None,
+    }));
+    let mut seen = HashSet::new();
+    layers.retain(|layer| seen.insert(layer.digest.clone()));
+    layers
+}
 
 fn managed_layer_uuids(layers: &[OverlaybdLayerRef]) -> HashSet<String> {
     layers
@@ -122,8 +150,14 @@ impl SnapshotManager {
             .repository
             .publish_with_local_layers(metadata, manifest.clone(), recording, None)
             .await?;
-        self.publish_p2p_artifacts(&publication, &manifest, Vec::new())
-            .await;
+        self.publish_p2p_artifacts(&publication, &manifest, Vec::new(), complete_p2p_snapshot())
+            .await
+            .map_err(|error| {
+                crate::snapshot::RepositoryError::backend(
+                    "complete snapshot P2P publication",
+                    error,
+                )
+            })?;
         Ok(publication.record)
     }
 
@@ -292,25 +326,44 @@ impl SnapshotManager {
         prepared.append(&mut prepared_layers);
         let publication = publication?;
 
+        if complete_p2p_snapshot() && self.p2p_transport.is_none() {
+            return Err(crate::snapshot::RepositoryError::InvalidRequest {
+                reason: "complete P2P snapshot requires an enabled P2P transport".into(),
+            });
+        }
+
         if self.p2p_transport.is_some() {
             let p2p_started = Instant::now();
-            self.publish_p2p_artifacts(&publication, &manifest, prepared)
+            let p2p_result = self
+                .publish_p2p_artifacts(&publication, &manifest, prepared, complete_p2p_snapshot())
                 .await;
             migration_timing::log_stage(
                 "snapshot_p2p_publish",
                 p2p_started.elapsed(),
-                "completed_best_effort",
+                if p2p_result.is_err() {
+                    "error"
+                } else if complete_p2p_snapshot() {
+                    "ok"
+                } else {
+                    "completed_best_effort"
+                },
                 source_sandbox_id.as_deref(),
                 Some(&snapshot_id),
                 Some(backend),
                 Some("p2p"),
                 None,
             );
+            p2p_result.map_err(|error| {
+                crate::snapshot::RepositoryError::backend(
+                    "complete snapshot P2P publication",
+                    error,
+                )
+            })?;
         }
         Ok(publication.record)
     }
 
-    /// Best effort attempt to publish snapshot artifacts to P2P.
+    /// Best effort normally; complete-mode publications must all succeed.
     #[tracing::instrument(skip(self, publication, manifest, prepared), fields(snapshot_id = %publication.record.id))]
     async fn publish_p2p_artifacts(
         &self,
@@ -320,14 +373,19 @@ impl SnapshotManager {
             SnapshotP2pArtifact,
             Box<dyn crate::p2p::PreparedP2pPublication>,
         )>,
-    ) {
+        strict: bool,
+    ) -> anyhow::Result<()> {
         let Some(transport) = self.p2p_transport.as_ref() else {
-            return;
+            anyhow::ensure!(
+                !strict,
+                "complete P2P snapshot requires an enabled P2P transport"
+            );
+            return Ok(());
         };
         let record = &publication.record;
         let snapshot_id = &record.id;
         let Some(committed) = record.committed.as_ref() else {
-            return;
+            return Ok(());
         };
 
         // Prepare the manifest and VM state.
@@ -394,7 +452,107 @@ impl SnapshotManager {
         let mut keys = HashSet::new();
         artifacts.retain(|artifact| keys.insert(artifact.key.clone()));
 
-        // Publish all artifacts concurrently, but don't fail if any individual artifact fails to publish.
+        // Retain downloaded/copied files until Copy-mode publications finish.
+        // This is a staging area, not a new durable layer store.
+        let complete_layers = if strict {
+            Some(tempfile::tempdir().context("create complete P2P layer staging directory")?)
+        } else {
+            None
+        };
+        if let Some(staging) = complete_layers.as_ref() {
+            let started = Instant::now();
+            let mut downloaded_bytes = 0u64;
+            let mut local_paths = std::collections::HashMap::new();
+            for path in std::iter::once(&manifest.rootfs.image_config_path)
+                .chain(std::iter::once(&manifest.memory.image_config_path))
+                .chain(
+                    manifest
+                        .attached_drives
+                        .iter()
+                        .map(|drive| &drive.image_config_path),
+                )
+            {
+                let config = overlaybd::config::load_image_config(path)?;
+                for layer in config.lowers {
+                    let candidates = if !layer.file.is_empty() {
+                        vec![std::path::PathBuf::from(&layer.file)]
+                    } else if !layer.dir.is_empty() {
+                        [
+                            overlaybd::layer_metadata::COMMIT_FILE_NAME,
+                            overlaybd::layer_metadata::SEALED_FILE_NAME,
+                        ]
+                        .iter()
+                        .map(|name| std::path::Path::new(&layer.dir).join(name))
+                        .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    local_paths.insert(layer.digest, candidates);
+                }
+            }
+            let completion: anyhow::Result<()> = async {
+                for (index, layer) in committed_managed_layers(committed).into_iter().enumerate() {
+                    let artifact_key = crate::overlaybd::layer_key_from_digest(&layer.digest);
+                    if keys.contains(&artifact_key) {
+                        continue;
+                    }
+                    if transport
+                        .lookup(&artifact_key)
+                        .await?
+                        .is_some_and(|descriptor| descriptor.providers.iter().any(|p| p.is_local()))
+                    {
+                        continue;
+                    }
+                    let destination = staging.path().join(format!("layer-{index}"));
+                    let mut copied = false;
+                    for source in local_paths.get(&layer.digest).into_iter().flatten() {
+                        // Copy before validating: GC may reclaim the source and
+                        // registration must retain a stable, exact committed file.
+                        if tokio::fs::copy(source, &destination).await.is_ok() {
+                            let actual = crate::digest::FileDigest::describe(&destination).await?;
+                            if actual.sha256 == layer.digest && actual.size == layer.size {
+                                copied = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !copied {
+                        self.repository
+                            .materialize_p2p_layer(&layer.digest, &destination)
+                            .await?;
+                        downloaded_bytes += layer.size;
+                    }
+                    let actual = crate::digest::FileDigest::describe(&destination).await?;
+                    anyhow::ensure!(
+                        actual.sha256 == layer.digest && actual.size == layer.size,
+                        "complete P2P layer integrity mismatch for {}",
+                        layer.digest
+                    );
+                    artifacts.push(SnapshotP2pArtifact::content_addressed_overlaybd_layer(
+                        destination,
+                        layer.digest,
+                        layer.size,
+                    ));
+                    keys.insert(artifact_key);
+                }
+                Ok(())
+            }
+            .boxed()
+            .await;
+            migration_timing::log_stage(
+                "snapshot_p2p_complete_layers",
+                started.elapsed(),
+                if completion.is_ok() { "ok" } else { "error" },
+                None,
+                Some(&snapshot_id.to_string()),
+                Some("oss"),
+                Some("oss"),
+                Some(downloaded_bytes),
+            );
+            completion?;
+        }
+
+        // Preserve best-effort publication unless complete mode was requested.
         let publications = artifacts
             .into_iter()
             .map(|artifact| {
@@ -407,14 +565,18 @@ impl SnapshotManager {
             .collect::<Vec<_>>();
         // Converted or unused candidates were never advertised.
         drop(prepared);
-        stream::iter(publications)
-            .for_each_concurrent(SNAPSHOT_P2P_PUBLISH_CONCURRENCY, |(artifact, prepared)| async move {
+        let mut pending = futures::stream::FuturesUnordered::new();
+        for (artifact, prepared) in publications {
+            pending.push(async move {
                 info!(snapshot_id = %snapshot_id, key = %artifact.key, "snapshot P2P artifact publication started");
                 let result = match prepared {
                     Some(prepared) => prepared.publish().await.map_err(anyhow::Error::from),
                     None => artifact.publish(transport).await,
                 };
                 if let Err(error) = result {
+                    if strict {
+                        return Err(error.context(format!("required P2P artifact {}", artifact.key)));
+                    }
                     warn!(
                         key = %artifact.key,
                         source = %artifact.source,
@@ -422,8 +584,18 @@ impl SnapshotManager {
                         "failed to publish snapshot artifact to P2P"
                     );
                 }
-            })
-            .await;
+                Ok::<(), anyhow::Error>(())
+            });
+            if pending.len() == SNAPSHOT_P2P_PUBLISH_CONCURRENCY {
+                if let Some(result) = pending.next().await {
+                    result?;
+                }
+            }
+        }
+        while let Some(result) = pending.next().await {
+            result?;
+        }
+        Ok(())
     }
 
     /// Loads a snapshot record by id or alias.
@@ -568,6 +740,139 @@ mod tests {
     use std::path::Path;
     use tempfile::TempDir;
 
+    #[test]
+    fn complete_layers_include_inherited_memory_and_rootfs_once() {
+        let mut committed = crate::snapshot::CommittedSnapshot::mock();
+        let a = ManagedLayer {
+            digest: "sha256:a".into(),
+            size: 10,
+            uuid: None,
+        };
+        let b = ManagedLayer {
+            digest: "sha256:b".into(),
+            size: 20,
+            uuid: None,
+        };
+        committed.memory_layers = vec![a.clone()];
+        committed.rootfs_layers =
+            vec![OverlaybdLayerRef::Managed(a), OverlaybdLayerRef::Managed(b)];
+        let layers = committed_managed_layers(&committed);
+        assert_eq!(layers.len(), 2);
+        assert_eq!(layers.iter().map(|layer| layer.size).sum::<u64>(), 30);
+    }
+
+    #[tokio::test]
+    async fn complete_publication_materializes_inherited_dir_layer_without_repository_read() {
+        let workspace = TempDir::new().unwrap();
+        let mut manager = test_manager(workspace.path());
+        let transport = Arc::new(MockTransport::default());
+        manager.p2p_transport = Some(transport.clone());
+        let (rootfs, _, manifest) =
+            write_mock_built_artifacts(&workspace.path().join("artifacts")).unwrap();
+        let mut publication = manager
+            .repository
+            .publish_with_local_layers(
+                SnapshotPublishMetadata::mock(),
+                manifest.clone(),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let descriptor = crate::digest::FileDigest::describe(&rootfs).await.unwrap();
+        let directory = workspace.path().join("cached-history");
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::copy(
+            &rootfs,
+            directory.join(overlaybd::layer_metadata::COMMIT_FILE_NAME),
+        )
+        .unwrap();
+        std::fs::write(&manifest.rootfs.image_config_path, serde_json::to_vec(&serde_json::json!({
+            "lowers": [{"digest": descriptor.sha256, "size": descriptor.size, "dir": directory}],
+        })).unwrap()).unwrap();
+        let mut committed = crate::snapshot::CommittedSnapshot::mock();
+        committed
+            .rootfs_layers
+            .push(OverlaybdLayerRef::Managed(ManagedLayer {
+                digest: descriptor.sha256,
+                size: descriptor.size,
+                uuid: None,
+            }));
+        publication.record.committed = Some(committed);
+        // POSIX has no materialize_p2p_layer implementation: success proves
+        // the inherited dir= source was found and validated locally.
+        manager
+            .publish_p2p_artifacts(&publication, &manifest, Vec::new(), true)
+            .await
+            .unwrap();
+        assert_eq!(
+            transport
+                .publish_count
+                .load(std::sync::atomic::Ordering::Relaxed),
+            3
+        );
+        std::fs::write(
+            directory.join(overlaybd::layer_metadata::COMMIT_FILE_NAME),
+            b"corrupted!",
+        )
+        .unwrap();
+        assert!(manager
+            .publish_p2p_artifacts(&publication, &manifest, Vec::new(), true)
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn complete_publication_fails_on_missing_history_and_publication_error() {
+        let workspace = TempDir::new().unwrap();
+        let mut manager = test_manager(workspace.path());
+        let transport = Arc::new(MockTransport::default());
+        manager.p2p_transport = Some(transport.clone());
+        let (_, _, manifest) =
+            write_mock_built_artifacts(&workspace.path().join("artifacts")).unwrap();
+        let mut publication = manager
+            .repository
+            .publish_with_local_layers(
+                SnapshotPublishMetadata::mock(),
+                manifest.clone(),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let mut committed = crate::snapshot::CommittedSnapshot::mock();
+        committed.memory_layers.push(ManagedLayer {
+            digest: format!("sha256:{}", "a".repeat(64)),
+            size: 10,
+            uuid: None,
+        });
+        publication.record.committed = Some(committed);
+        let error = manager
+            .publish_p2p_artifacts(&publication, &manifest, Vec::new(), true)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("materialization"));
+        assert_eq!(
+            transport
+                .publish_count
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+        publication.record.committed = Some(crate::snapshot::CommittedSnapshot::mock());
+        transport
+            .fail_publish
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(manager
+            .publish_p2p_artifacts(&publication, &manifest, Vec::new(), true)
+            .await
+            .is_err());
+        // Normal snapshots retain their original best-effort semantics.
+        assert!(manager
+            .publish_p2p_artifacts(&publication, &manifest, Vec::new(), false)
+            .await
+            .is_ok());
+    }
+
     fn test_manager(root: &Path) -> SnapshotManager {
         let backend = PosixFsBackend::new(PosixFsBackendConfig {
             root: root.join("repository"),
@@ -658,8 +963,9 @@ mod tests {
             })
             .collect();
         manager
-            .publish_p2p_artifacts(&publication, &manifest, prepared)
-            .await;
+            .publish_p2p_artifacts(&publication, &manifest, prepared, false)
+            .await
+            .unwrap();
         assert_eq!(published.load(Ordering::SeqCst), 1);
         assert_eq!(dropped.load(Ordering::SeqCst), 2);
     }

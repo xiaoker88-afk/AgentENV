@@ -1265,6 +1265,14 @@ def summarize_run(
     lines.extend(["", *acquisition_lines, ""])
     lines.extend([*size_lines, ""])
     lines.extend([*oss_lines, ""])
+    complete = [e for e in pipeline if e.get("stage") == "snapshot_p2p_complete_layers"]
+    completion_line = (
+        "源端完整层链补齐："
+        f"S3下载 {sum(e.get('size_bytes', 0) for e in complete) / 1048576:.3f} MiB；"
+        f"累计耗时 {sum(e['duration_ms'] for e in complete):.3f} ms。"
+        "此项属于源端准备，不是目标端OSS流量或URMA传输耗时。"
+    ) if complete else "源端完整层链补齐：未采集。"
+    lines.extend([completion_line, ""])
     for field in (
         "status",
         "started_at",
@@ -1477,7 +1485,7 @@ def summarize_run(
                f"并发数：{run_info.get('concurrency', 'unknown')}。", "",
                f"创建来源：`{run_info.get('template_id') or run_info.get('image') or 'unknown'}`；"
                f"资源：`{json.dumps(run_info.get('sandbox_resources', {}), ensure_ascii=False)}`。", "",
-               *acquisition_lines, "", *size_lines, "", *oss_lines, "", "## 阶段时延", "",
+               *acquisition_lines, "", *size_lines, "", *oss_lines, "", completion_line, "", "## 阶段时延", "",
                "单位 ms；缺失阶段不补零。父子阶段及并行阶段不能直接相加。", "",
                "| 节点 | 阶段 | 来源 / 状态 | 样本数 | 平均 | P50 | P95 | 最小 | 最大 |",
                "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |"]
@@ -1489,6 +1497,7 @@ def summarize_run(
         "snapshot_repository_publish": "S3/仓库发布",
         "snapshot_p2p_prepare": "P2P 提前准备（与仓库发布并行）",
         "snapshot_p2p_publish": "提交后 P2P 发布",
+        "snapshot_p2p_complete_layers": "完整层链补齐（含源端S3下载）",
         "snapshot_record_load": "读取快照记录", "snapshot_runtime_resolve": "解析恢复信息",
         "snapshot_vm_state_fetch": "获取 VM state", "snapshot_manifest_fetch": "获取 manifest",
         "restore_prepare": "准备设备与网络", "restore_snapshot_load": "加载 Firecracker 快照",

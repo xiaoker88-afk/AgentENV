@@ -237,6 +237,22 @@ fn fallback_to_object_storage_would_mix_sources(
 
 #[async_trait]
 impl SnapshotRepository for OssSnapshotRepository {
+    async fn materialize_p2p_layer(
+        &self,
+        digest: &str,
+        destination: &Path,
+    ) -> RepositoryResult<()> {
+        self.client
+            .get_to_file(
+                &OssSnapshotArtifactLayout::managed_layer_key(digest),
+                destination,
+            )
+            .await
+            .map(|_| ())
+            .map_err(|error| {
+                RepositoryError::backend("materialize strict P2P managed layer", error)
+            })
+    }
     async fn create(&self, record: SnapshotRecord) -> RepositoryResult<SnapshotRecord> {
         if !matches!(record.source, SnapshotSource::Template { .. }) {
             return Err(RepositoryError::InvalidRequest {
