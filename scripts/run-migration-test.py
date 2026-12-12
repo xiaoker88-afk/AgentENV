@@ -85,6 +85,10 @@ def parse_args() -> argparse.Namespace:
     )
     parser.set_defaults(clear_target_cache=True)
     parser.add_argument(
+        "--verify-sha256", action="store_true",
+        help="diagnostic: hash source before migration and target after timed cat; exclude SHA time from migration/read timings",
+    )
+    parser.add_argument(
         "--ublk-log-path",
         default=env("AENV_BENCH_UBLK_LOG_PATH", "/var/lib/aenv/logs/ublk-daemon.log"),
         help="uvm-ublk-daemon log path on both runtime nodes",
@@ -625,12 +629,31 @@ def check_workload_sizes(aenv_binary: str, gateway: str, workload: dict) -> None
             )
 
 
+def hash_workload(aenv_binary: str, gateway: str, workload: dict, source: dict | None = None) -> dict:
+    checked = {"sandbox_id": workload["sandbox_id"], "ok": True, "artifacts": {}}
+    for kind, artifact in workload.get("artifacts", {}).items():
+        result = sandbox_exec(aenv_binary, gateway, workload["sandbox_id"],
+                              f"sha256sum {shlex.quote(artifact['path'])}")
+        fields = result["stdout"].split()
+        digest = fields[0].lower() if fields else ""
+        valid = result["ok"] and re.fullmatch(r"[0-9a-f]{64}", digest) is not None
+        expected = source["artifacts"][kind]["sha256"] if source else None
+        matches = digest == expected if valid and source else None
+        row = {**result, "path": artifact["path"], "sha256": digest if valid else None,
+               "expected_sha256": expected, "matches": matches,
+               "ok": bool(valid and (source is None or matches))}
+        checked["artifacts"][kind] = row
+        checked["ok"] = checked["ok"] and row["ok"]
+    return checked
+
+
 def prepare_workload(
     aenv_binary: str,
     gateway: str,
     sandbox_id: str,
     memory_mib: int,
     disk_mib: int,
+    verify_sha256: bool = False,
 ) -> dict:
     prepared = {"sandbox_id": sandbox_id, "ok": True, "artifacts": {}}
     for kind, size_mib in (("memory", memory_mib), ("disk", disk_mib)):
@@ -652,6 +675,9 @@ def prepare_workload(
         prepared["artifacts"][kind] = artifact
         if not result["ok"]:
             prepared["ok"] = False
+    if prepared["ok"] and verify_sha256:
+        prepared["sha256"] = hash_workload(aenv_binary, gateway, prepared)
+        prepared["ok"] = prepared["sha256"]["ok"]
     # Clear the source guest's file cache only after all workload writes.
     # tmpfs memory workload is retained; drop_caches does not discard its data.
     if prepared["ok"] and prepared["artifacts"]:
@@ -816,7 +842,7 @@ def decode_line(line: str) -> tuple[str, dict]:
     return line, fields
 
 
-def read_events(log_paths: list[pathlib.Path]) -> tuple[list[dict], list[str], dict]:
+def read_events(log_paths: list[pathlib.Path], *, after_cursor: str | None = None) -> tuple[list[dict], list[str], dict]:
     events: list[dict] = []
     warnings: list[str] = []
     counts = {
@@ -826,6 +852,8 @@ def read_events(log_paths: list[pathlib.Path]) -> tuple[list[dict], list[str], d
         "transports": set(),
         "nodes": defaultdict(lambda: {"lines": 0, "byte_messages": 0}),
     }
+    cursor_found = after_cursor is None
+    counts["cursor_found"] = cursor_found
     for path in log_paths:
         node = (
             path.stem.lower()
@@ -837,6 +865,13 @@ def read_events(log_paths: list[pathlib.Path]) -> tuple[list[dict], list[str], d
         coverage = counts["nodes"][node]  # Include empty journals in coverage diagnostics.
         with path.open(encoding="utf-8", errors="replace") as stream:
             for number, raw in enumerate(stream, 1):
+                if not cursor_found:
+                    try:
+                        cursor_found = json.loads(raw).get("__CURSOR") == after_cursor
+                    except (ValueError, AttributeError):
+                        pass
+                    counts["cursor_found"] = cursor_found
+                    continue
                 counts["lines"] += 1
                 coverage["lines"] += 1
                 try:
@@ -1216,8 +1251,9 @@ def acquisition_summary(events: list[dict], run_info: dict) -> list[str]:
                      **{name: sum(row[name] for row in samples) for name in (
                          "successes", "errors", "bytes", "unknown_bytes",
                          "success_duration_ms", "duration_ms")}})
+    scope = "迁移、cat、独立SHA诊断及1秒收尾" if run_info.get("verify_sha256") else "迁移、迁移后读回及1秒收尾"
     lines = ["## 目标端 P2P 获取累计结果", "",
-             "范围：本轮目标端日志窗口（迁移、迁移后读回及1秒收尾）；共享Artifact不按沙箱重复展开，实际重复操作仍累加。未关联记录单列，不冒充本轮迁移流量。", "",
+             f"范围：本轮目标端日志窗口（{scope}）；共享Artifact不按沙箱重复展开，实际重复操作仍累加。未关联记录单列，不冒充本轮迁移流量。", "",
              "| 后端 | 数据类别 | 字节口径 | 成功/失败次数 | 成功字节合计 MiB | 字节未知的成功次数 | 成功操作累计 ms | 全部操作累计 ms |",
              "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |"]
     for row in rows:
@@ -1229,6 +1265,31 @@ def acquisition_summary(events: list[dict], run_info: dict) -> list[str]:
         lines.append("| — | 未采集到新埋点，不代表零传输 | — | — | — | — | — | — |")
     lines += ["", "URMA耗时包含连接/导入及READ完成等待，不含Buffer租赁和后续HTTP交付；Iroh耗时为Downloader执行（含校验/存储，不含后续导出）。并发耗时是操作加和，不是墙钟或纯网络时间。",
               "Iroh字节是下载前后FsStore验证数据增量，不是网卡字节；缓存命中可为0，重叠并发请求可能重复观测同一增量。本地直接命中不产生远端获取记录。失败的部分传输、重试重复字节和协议开销未完整计量，不能据此计算真实网络带宽。"]
+    return lines
+
+
+def sha256_summary(run_info: dict, phase_events: list[dict], cursor_found: bool) -> list[str]:
+    if not run_info.get("verify_sha256"):
+        return []
+    targets = {row["sandbox_id"]: row for row in run_info.get("sha256_verification", [])}
+    lines = ["SHA-256 内容对照（独立诊断，不计入迁移及cat耗时）", "",
+             "| 沙箱 | 类型 | 源端SHA ms | 目标端SHA ms | 内容一致 |",
+             "| --- | --- | ---: | ---: | --- |"]
+    for workload in run_info.get("workload_preparation", []):
+        for kind, source in workload.get("sha256", {}).get("artifacts", {}).items():
+            target = targets.get(workload["sandbox_id"], {}).get("artifacts", {}).get(kind, {})
+            matches = target.get("matches")
+            status = "通过" if matches is True else "失败" if matches is False else "未完成"
+            lines.append(f"| {workload['sandbox_id']} | {kind} | {source['duration_ms']} | "
+                         f"{target.get('duration_ms', '—')} | {status} |")
+    if cursor_found:
+        reads = [e for e in phase_events if e["kind"] == "p2p_acquire" and e.get("backend") == "urma"]
+        size = sum(e.get("bytes") or 0 for e in reads if e.get("status") == "ok")
+        lines.append(f"SHA对照采集窗口：URMA成功返回 {size/1048576:.3f} MiB，"
+                     f"操作累计耗时 {sum(e['duration_ms'] for e in reads):.3f} ms。")
+    else:
+        lines.append("SHA对照采集窗口：未找到目标端journal边界，不能判断新增URMA字节。")
+    lines.append("该窗口是全窗口统计的子集，不能重复相加；含SHA及采集收尾，可能包含其他任务或延迟日志。源端哈希在迁移前执行，目标端哈希在所有cat计时结束后执行，均会实际读取文件内容。")
     return lines
 
 
@@ -1321,6 +1382,14 @@ def summarize_run(
     size_lines = workload_size_summary(run_info)
     oss_lines = oss_layer_summary(events)
     diagnostic_lines = layer_diagnostic_summary(events)
+    sha_events, sha_cursor_found = [], False
+    target_journal = log_dir / "node-b.log"
+    if run_info.get("sha256_target_cursor") and target_journal.exists():
+        sha_events, _, sha_counts = read_events([target_journal], after_cursor=run_info["sha256_target_cursor"])
+        sha_cursor_found = sha_counts["cursor_found"]
+    sha_lines = sha256_summary(run_info, sha_events, sha_cursor_found)
+    if run_info.get("verify_sha256"):
+        acquisition_lines += ["注意：本次全窗口字节包含独立SHA-256诊断；迁移与cat耗时不包含SHA，不能把窗口总流量仅归为迁移/cat。"]
     pipeline, timings, unlinked = correlate_events(events, run_info)
     detected = next(iter(counts["transports"])) if len(counts["transports"]) == 1 else "unknown"
     transport = (
@@ -1336,6 +1405,7 @@ def summarize_run(
     lines.extend([*size_lines, ""])
     lines.extend([*oss_lines, ""])
     lines.extend([*diagnostic_lines, ""])
+    lines.extend([*sha_lines, ""])
     complete = [e for e in pipeline if e.get("stage") == "snapshot_p2p_complete_layers"]
     completion_line = (
         "源端完整层链补齐："
@@ -1556,7 +1626,7 @@ def summarize_run(
                f"并发数：{run_info.get('concurrency', 'unknown')}。", "",
                f"创建来源：`{run_info.get('template_id') or run_info.get('image') or 'unknown'}`；"
                f"资源：`{json.dumps(run_info.get('sandbox_resources', {}), ensure_ascii=False)}`。", "",
-               *acquisition_lines, "", *size_lines, "", *oss_lines, "", *diagnostic_lines, "", completion_line, "", "## 阶段时延", "",
+               *acquisition_lines, "", *size_lines, "", *oss_lines, "", *diagnostic_lines, "", *sha_lines, "", completion_line, "", "## 阶段时延", "",
                "单位 ms；缺失阶段不补零。父子阶段及并行阶段不能直接相加。", "",
                "| 节点 | 阶段 | 来源 / 状态 | 样本数 | 平均 | P50 | P95 | 最小 | 最大 |",
                "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |"]
@@ -1613,7 +1683,7 @@ def summarize_run(
                        f"{row['throughput_mib_s']:.3f} |")
     summary += ["", "## 说明", "",
                 "准备阶段不计算 SHA-256；新运行在源 guest 写完数据后 sync 并清理 page cache，清理失败会使准备失败。"
-                "内存 workload 位于 tmpfs，清缓存不会删除该数据。本报告不验证内容哈希一致性。", "",
+                "内存 workload 位于 tmpfs，清缓存不会删除该数据。未指定 --verify-sha256 时不验证内容哈希一致性。", "",
                 "旧日志重新汇总时不会补做缓存清理，应以 run-info.json 中准备记录为准。", "",
                 f"详细报告：`{output.name}`；时间线：`migration-timeline.log`；原始日志：`{log_dir.name}/`。"]
     markdown_output = run_dir / "summary.md"
@@ -1640,6 +1710,8 @@ def main() -> int:
         raise TestFailure("concurrency must be >= 1 and a source must not be empty")
     if args.memory_workload_mib < 0 or args.disk_workload_mib < 0:
         raise TestFailure("workload sizes must be >= 0")
+    if args.verify_sha256 and not (args.memory_workload_mib or args.disk_workload_mib):
+        raise TestFailure("--verify-sha256 requires a memory or disk workload")
     if args.sandbox_memory_mb < 1 or args.sandbox_disk_mb < 1:
         raise TestFailure("sandbox memory and disk sizes must be >= 1")
     if not args.template_id and args.memory_workload_mib >= args.sandbox_memory_mb:
@@ -1688,6 +1760,8 @@ def main() -> int:
         "workload_preparation": [],
         "migrations": [],
         "post_migration_reads": [],
+        "verify_sha256": args.verify_sha256,
+        "sha256_verification": [],
         "errors": [],
         "target_cache_cleanup": {
             "enabled": args.clear_target_cache,
@@ -1776,6 +1850,7 @@ def main() -> int:
                         sandbox_id,
                         args.memory_workload_mib,
                         args.disk_workload_mib,
+                        **({"verify_sha256": True} if args.verify_sha256 else {}),
                     )
                     for sandbox_id in sandbox_ids
                 ]
@@ -1798,6 +1873,8 @@ def main() -> int:
             target, _ = hosts[label]
             ublk_offsets[label] = remote_file_size(target, args.ublk_log_path, f"{label} ublk log")
         run_info["journal_scope"] = "migration, post-migration reads, plus 1s drain"
+        if args.verify_sha256:
+            run_info["journal_scope"] = "migration, timed cat, separate SHA-256 diagnostic, plus 1s drain"
         print(f"[migrate] submitting {len(sandbox_ids)} concurrent migrations", flush=True)
         migration_started = time.monotonic()
         with concurrent.futures.ThreadPoolExecutor(max_workers=args.concurrency) as executor:
@@ -1854,6 +1931,20 @@ def main() -> int:
                     f"post-migration byte read failed in {len(failed)} of "
                     f"{len(sandbox_ids)} sandboxes"
                 )
+            if args.verify_sha256:
+                # The migration and cat timers have BOTH stopped. Use B's own
+                # journal cursor, not cross-host wall clocks, to delimit SHA traffic.
+                run_info["sha256_target_cursor"] = journal_cursor(args.target_ssh, args.runtime_unit, "SHA-256 boundary")
+                print("[sha256] checking target content outside migration/cat timers", flush=True)
+                with concurrent.futures.ThreadPoolExecutor(max_workers=args.concurrency) as executor:
+                    futures = [executor.submit(hash_workload, args.aenv_binary, args.gateway,
+                                               expected[sandbox_id], expected[sandbox_id]["sha256"])
+                               for sandbox_id in sandbox_ids]
+                    for future in concurrent.futures.as_completed(futures):
+                        run_info["sha256_verification"].append(future.result())
+                        write_run_info(run_info_path, run_info)
+                if any(not result["ok"] for result in run_info["sha256_verification"]):
+                    raise TestFailure("SHA-256 content comparison failed; see run-info.json")
         run_info["status"] = "succeeded"
     except KeyboardInterrupt:
         exit_code = 130

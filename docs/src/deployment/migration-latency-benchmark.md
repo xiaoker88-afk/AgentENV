@@ -734,6 +734,37 @@ python3 scripts/run-migration-test.py --summarize /实际测试目录
 ```
 # 严格 P2P Layer 测试（可选）
 
+## SHA-256 内容读取对照（只更新Python脚本）
+
+在原命令末尾增加 `--verify-sha256`，不需要替换 server 或 daemon。
+该参数默认关闭，建议仅用于并发1的定位：
+
+```bash
+python3 scripts/run-migration-test.py \
+  --concurrency 1 \
+  --template-id 01a23565-722e-7dc0-b148-8e88b0d72303 \
+  --target-node node-b \
+  --node-b-ssh root@90.96.10.112 \
+  --ublk-log-path /home/aenv/logs/ublk-daemon.log \
+  --transport urma \
+  --memory-workload-mib 100 \
+  --disk-workload-mib 0 \
+  --verify-sha256
+```
+
+以上模板ID、SSH地址和日志路径需对应你的实际环境；API Key仍通过环境变量提供。
+源端随机文件写完后计算SHA-256，再执行原有guest缓存清理，然后才开始迁移。
+目标端先完成所有迁移、原有cat读取计时和大小检查，再单独计算SHA-256并比较。
+源端/目标端SHA耗时都不计入迁移或cat指标；它们单独列在两个summary中，
+不一致或命令失败使本轮失败。原始哈希和命令结果保存在run-info.json。
+
+SHA前记录目标端自身的journal游标，从完整node-b.log中解析其后的URMA事件，
+不依赖两台机器的时钟同步，也不重新追加相同事件。summary单列SHA采集窗口的
+字节和操作耗时；这只是全窗口统计的子集，不可相加，也不等于独占SHA流量，
+可能包含其他任务、收尾和延迟日志。未找到游标时显示未采集，不冒充0。
+开启对照后全窗口统计包含目标SHA引发的读取，不得与原来的迁移/cat窗口直接比较。
+源端哈希也会预读数据，因此这是内容/链路诊断，不是严格冷缓存性能测试。
+
 ## 定位逻辑读取量与URMA字节不一致
 
 临时诊断时，在 A、B 的 `agentenv` systemd override 已有 `[Service]` 中追加：

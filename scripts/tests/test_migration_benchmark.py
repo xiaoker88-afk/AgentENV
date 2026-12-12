@@ -11,6 +11,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from contextlib import ExitStack
 from unittest import mock
 
 SCRIPT = pathlib.Path(__file__).resolve().parents[1] / "run-migration-test.py"
@@ -53,6 +54,19 @@ def info():
 
 
 class ReportTests(unittest.TestCase):
+    def test_sha_window_uses_journal_cursor_without_double_counting(self):
+        event = {"schema": "agentenv.p2p-acquire.v1", "backend": "urma", "key": "layer/test",
+                 "status": "ok", "bytes": 1048576, "duration_ms": 1, "byte_basis": "read_completed"}
+        path = self.log("node-b", *[json.dumps({"__CURSOR": cursor,
+            "MESSAGE": "AENV_P2P_ACQUIRE " + json.dumps(event)}) for cursor in ("before", "boundary", "sha")])
+        all_events, _, _ = bench.read_events([path])
+        phase, _, counts = bench.read_events([path], after_cursor="boundary")
+        self.assertEqual(len(all_events), 3)
+        self.assertEqual(len(phase), 1)
+        self.assertTrue(counts["cursor_found"])
+        self.assertFalse(bench.read_events([path], after_cursor="missing")[2]["cursor_found"])
+        self.assertIn("1.000 MiB", "\n".join(bench.sha256_summary({"verify_sha256": True}, phase, True)))
+
     def test_layer_diagnostics_link_reused_layers_and_separate_cache_probes(self):
         digest = "sha256:" + "a" * 64
         key = "overlaybd-layer/v1/" + digest
@@ -476,6 +490,60 @@ class HttpTests(unittest.TestCase):
 
 
 class RunnerTests(unittest.TestCase):
+    def test_sha_content_match_mismatch_and_source_hash_before_cache_cleanup(self):
+        commands = []
+        def execute(_binary, _gateway, _sandbox, command, **_kwargs):
+            commands.append(command)
+            return {"ok": True, "stdout": "a" * 64 + "  file\n" if command.startswith("sha256sum") else "",
+                    "stderr": "", "duration_ms": 5000}
+        with mock.patch.object(bench, "sandbox_exec", side_effect=execute):
+            prepared = bench.prepare_workload("aenv", "gateway", "s1", 1, 0, verify_sha256=True)
+            matched = bench.hash_workload("aenv", "gateway", prepared, prepared["sha256"])
+        self.assertTrue(matched["ok"])
+        self.assertTrue(matched["artifacts"]["memory"]["matches"])
+        self.assertTrue(commands[1].startswith("sha256sum"))
+        self.assertIn("drop_caches", commands[2])
+        for output in ("b" * 64 + "  file\n", "invalid"):
+            with mock.patch.object(bench, "sandbox_exec", return_value={
+                "ok": True, "stdout": output, "stderr": "", "duration_ms": 1
+            }):
+                self.assertFalse(bench.hash_workload("aenv", "gateway", prepared, prepared["sha256"])["ok"])
+
+    def test_sha_runs_after_migration_and_all_read_timers_stop(self):
+        with tempfile.TemporaryDirectory() as root:
+            with mock.patch.object(sys, "argv", [str(SCRIPT), "--concurrency", "1", "--image", "img",
+                "--memory-workload-mib", "1", "--verify-sha256", "--no-clear-target-cache", "--output-root", root]):
+                args = bench.parse_args()
+            workload = {"sandbox_id": "s1", "ok": True, "artifacts": {"memory": {
+                "path": "/dev/shm/test", "size_bytes": 1048576, "duration_ms": 7,
+                "throughput_mib_s": 1, "checksum_matches": None, "ok": True}},
+                "sha256": {"ok": True, "artifacts": {"memory": {"sha256": "a" * 64, "duration_ms": 5000}}}}
+            def target_sha(*_):
+                current = json.loads(next(pathlib.Path(root).glob("*/run-info.json")).read_text())
+                self.assertEqual(current["migration_batch_duration_ms"], 2000)
+                self.assertEqual(current["post_migration_read_batch_duration_ms"], 3000)
+                return {"sandbox_id": "s1", "ok": True, "artifacts": {"memory": {
+                    "matches": True, "duration_ms": 99000}}}
+            def collect(*arguments):
+                arguments[-1].touch()
+            patches = {
+                "parse_args": lambda: args, "ensure_service_active": lambda *_: None,
+                "wait_for_target_ready": lambda *_: None, "wait_for_gateway_bindings": lambda *_: None,
+                "journal_cursor": lambda *_: "cursor", "remote_file_size": lambda *_: 0,
+                "create_sandbox": lambda *_: {"ok": True, "sandbox_id": "s1"},
+                "prepare_workload": lambda *_, **__: workload, "check_workload_sizes": lambda *_: None,
+                "verify_workload": lambda *_: workload, "hash_workload": target_sha,
+                "migrate_sandbox": lambda *_: {"ok": True, "sandbox_id": "s1", "http_status": 200, "duration_ms": 2000},
+                "collect_journal": collect, "collect_file_since": collect,
+            }
+            with ExitStack() as stack:
+                for name, replacement in patches.items():
+                    stack.enter_context(mock.patch.object(bench, name, side_effect=replacement))
+                stack.enter_context(mock.patch.dict(os.environ, {"AENV_API_KEY": "key"}))
+                stack.enter_context(mock.patch.object(bench.time, "sleep"))
+                stack.enter_context(mock.patch.object(bench.time, "monotonic", side_effect=[0, 1, 10, 12, 20, 23]))
+                self.assertEqual(bench.main(), 0)
+
     def test_running_config_argument_overrides_stale_environment(self):
         results = [subprocess.CompletedProcess([], 0, 'AENV_CONFIG_PATH=/old.toml', ''),
                    subprocess.CompletedProcess([], 0, '123\n', ''),
