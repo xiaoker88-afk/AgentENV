@@ -414,6 +414,14 @@ impl ImageService {
             .as_ref()
             .context("background download requires a file cache backend")?;
         let source = self.open_backend_source_with_size(url, source_size).await?;
+        let source = if std::env::var("AENV_LAYER_P2P_ONLY").as_deref() == Ok("1")
+            && Self::is_oss_url(url)
+        {
+            self.wrap_oss_source_with_p2p(url, source_size, source)
+                .await?
+        } else {
+            source
+        };
         let cache_file = Self::open_cached_blob(cache, url, source, source_size).await?;
         Ok((
             cache_file.clone(),
@@ -602,10 +610,13 @@ impl ImageService {
         source_size: Option<u64>,
         oss_source: Arc<dyn VirtualFile>,
     ) -> Result<Arc<dyn VirtualFile>> {
+        let strict = std::env::var("AENV_LAYER_P2P_ONLY").as_deref() == Ok("1");
         let Some(digest) = Self::digest_from_blob_url(url) else {
+            anyhow::ensure!(!strict, "strict P2P-only mode requires a Layer digest");
             return Ok(oss_source);
         };
         let Some(p2p_url) = self.p2p_digest_url(&digest) else {
+            anyhow::ensure!(!strict, "strict P2P-only mode requires a P2P facade");
             return Ok(oss_source);
         };
         let size = match source_size {
@@ -613,6 +624,9 @@ impl ImageService {
             None => oss_source.size().await?,
         };
         let p2p_source: Arc<dyn VirtualFile> = Arc::new(P2pRangeFile::new(p2p_url, size));
+        if strict {
+            return Ok(p2p_source);
+        }
         Ok(Arc::new(P2pFallbackFile::new(
             p2p_source,
             oss_source,

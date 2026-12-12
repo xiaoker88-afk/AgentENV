@@ -385,6 +385,18 @@ impl VirtualFile for OssFile {
         if len == 0 {
             return Ok(Bytes::new());
         }
+        if std::env::var("AENV_LAYER_P2P_ONLY").as_deref() == Ok("1") {
+            tracing::info!(
+                "AENV_OSS_LAYER_READ {}",
+                serde_json::json!({
+                    "schema": "agentenv.oss-layer-read.v1",
+                    "bytes": 0,
+                    "duration_ms": 0,
+                    "status": "error",
+                })
+            );
+            anyhow::bail!("strict P2P-only mode forbids OSS Layer data reads");
+        }
 
         let size = self.size().await?;
         if offset >= size {
@@ -414,6 +426,15 @@ impl VirtualFile for OssFile {
             &result,
             |data| data.len() as u64,
             start.elapsed(),
+        );
+        tracing::info!(
+            "AENV_OSS_LAYER_READ {}",
+            serde_json::json!({
+                "schema": "agentenv.oss-layer-read.v1",
+                "bytes": result.as_ref().map_or(0, |data| data.len()),
+                "duration_ms": start.elapsed().as_secs_f64() * 1000.0,
+                "status": if result.is_ok() { "ok" } else { "error" },
+            })
         );
 
         result

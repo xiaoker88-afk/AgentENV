@@ -53,6 +53,17 @@ def info():
 
 
 class ReportTests(unittest.TestCase):
+    def test_oss_layer_reads_are_counted_only_on_target(self):
+        record = "AENV_OSS_LAYER_READ " + json.dumps({
+            "schema": "agentenv.oss-layer-read.v1", "bytes": 1048576,
+            "duration_ms": 2.5, "status": "ok"
+        })
+        paths = [self.log("node-a-ublk", record), self.log("node-b-ublk", record)]
+        events, _, counts = bench.read_events(paths)
+        self.assertEqual(counts["parse_errors"], 0)
+        text = "\n".join(bench.oss_layer_summary(events))
+        self.assertIn("| 1 | 0 | 1.000 | 2.500 |", text)
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)

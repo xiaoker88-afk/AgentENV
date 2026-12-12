@@ -732,3 +732,31 @@ migration_total
 ```bash
 python3 scripts/run-migration-test.py --summarize /实际测试目录
 ```
+# 严格 P2P Layer 测试（可选）
+
+重新编译并替换目标节点的 `uvm-ublk-daemon` 后，可在目标节点执行
+`sudo systemctl edit agentenv`，加入：
+
+```ini
+[Service]
+Environment=AENV_LAYER_P2P_ONLY=1
+```
+
+然后执行 `sudo systemctl daemon-reload`、`sudo systemctl restart agentenv`。
+子进程 daemon 必须继承该环境变量，可通过 `/proc/<daemon-pid>/environ` 核实。
+测试脚本停止并启动服务后，此 systemd 配置仍然有效。
+
+此开关默认关闭。开启后，OSS-managed Layer 的缓存未命中只能从本地
+P2P facade 获取；P2P 失败不再回退 OSS，直接 OSS Layer 数据读取也会报错。
+本地完整 Layer 文件和已有块缓存仍可命中，因此必须保留测试前的缓存清理，
+且不能据此保证所有基础 Layer 都来自远端。S3 发布、HEAD 和快照元数据读取
+不受影响；此开关并不禁止 Registry 基础镜像的 origin 路由。
+
+继续关闭 `[ublk.overlaybd] download_enable` 以及
+`[memory_snapshot.background_download] enable`。无需改变 URMA READ 窗口参数。
+汇总报告增加目标端 OSS Layer 成功返回 MiB、次数和累计耗时，不输出逐条日志。
+无事件只有在确认新 daemon 生效、日志完整时才可解释为零；不含上传、HEAD、
+快照记录、网卡协议开销或失败重试中的部分字节。
+
+恢复普通模式时，从上述 override 删除 `AENV_LAYER_P2P_ONLY` 配置行，
+再次 daemon-reload 并重启服务；不要删除其他已有 override 设置。

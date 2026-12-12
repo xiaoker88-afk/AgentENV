@@ -868,6 +868,18 @@ def read_events(log_paths: list[pathlib.Path]) -> tuple[list[dict], list[str], d
                             raise ValueError("invalid duration_ms")
                         events.append(event)
                         continue
+                    if "AENV_OSS_LAYER_READ " in message:
+                        event = json.JSONDecoder().raw_decode(
+                            message.split("AENV_OSS_LAYER_READ ", 1)[1].strip()
+                        )[0]
+                        duration = float(event["duration_ms"])
+                        if (event.get("schema") != "agentenv.oss-layer-read.v1"
+                                or not isinstance(event.get("bytes"), int) or event["bytes"] < 0
+                                or not math.isfinite(duration) or duration < 0
+                                or event.get("status") not in ("ok", "error")):
+                            raise ValueError("invalid OSS Layer read record")
+                        events.append({**event, "node": node, "kind": "oss_layer_read"})
+                        continue
                     if "AENV_P2P_ACQUIRE " in message:
                         event = json.JSONDecoder().raw_decode(
                             message.split("AENV_P2P_ACQUIRE ", 1)[1].strip()
@@ -1115,6 +1127,18 @@ def workload_size_summary(run_info: dict) -> list[str]:
     return lines
 
 
+def oss_layer_summary(events: list[dict]) -> list[str]:
+    rows = [e for e in events if e["kind"] == "oss_layer_read" and e["node"] == "node-b"]
+    success = [e for e in rows if e["status"] == "ok"]
+    return ["目标端 OSS Layer 数据读取（不含发布上传、元数据和协议开销）", "",
+            "| 成功次数 | 失败次数 | 返回 MiB | 累计操作 ms |",
+            "| ---: | ---: | ---: | ---: |",
+            f"| {len(success)} | {len(rows) - len(success)} | "
+            f"{sum(e['bytes'] for e in success) / 1048576:.3f} | "
+            f"{sum(e['duration_ms'] for e in rows):.3f} |",
+            "无事件表示未观测到OSS数据读取；只有确认已替换带埋点的daemon且日志完整，才能据此判断为零。"]
+
+
 def acquisition_summary(events: list[dict], run_info: dict) -> list[str]:
     rows = acquisition_statistics(events, run_info)
     for backend, basis in sorted({(row["backend"], row["byte_basis"]) for row in rows}):
@@ -1226,6 +1250,7 @@ def summarize_run(
     events, warnings, counts = read_events(logs)
     acquisition_lines = acquisition_summary(events, run_info)
     size_lines = workload_size_summary(run_info)
+    oss_lines = oss_layer_summary(events)
     pipeline, timings, unlinked = correlate_events(events, run_info)
     detected = next(iter(counts["transports"])) if len(counts["transports"]) == 1 else "unknown"
     transport = (
@@ -1239,6 +1264,7 @@ def summarize_run(
     ]
     lines.extend(["", *acquisition_lines, ""])
     lines.extend([*size_lines, ""])
+    lines.extend([*oss_lines, ""])
     for field in (
         "status",
         "started_at",
@@ -1451,7 +1477,7 @@ def summarize_run(
                f"并发数：{run_info.get('concurrency', 'unknown')}。", "",
                f"创建来源：`{run_info.get('template_id') or run_info.get('image') or 'unknown'}`；"
                f"资源：`{json.dumps(run_info.get('sandbox_resources', {}), ensure_ascii=False)}`。", "",
-               *acquisition_lines, "", *size_lines, "", "## 阶段时延", "",
+               *acquisition_lines, "", *size_lines, "", *oss_lines, "", "## 阶段时延", "",
                "单位 ms；缺失阶段不补零。父子阶段及并行阶段不能直接相加。", "",
                "| 节点 | 阶段 | 来源 / 状态 | 样本数 | 平均 | P50 | P95 | 最小 | 最大 |",
                "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |"]
