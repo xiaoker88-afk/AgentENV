@@ -1096,6 +1096,25 @@ def acquisition_statistics(events: list[dict], run_info: dict) -> list[dict]:
     return [grouped[key] for key in sorted(grouped)]
 
 
+def workload_size_summary(run_info: dict) -> list[str]:
+    lines = ["文件大小校验（不计入迁移和读取耗时）", "",
+             "仅校验文件大小，不代表内容哈希一致或全部经P2P传输。未采集不代表通过。", "",
+             "| 沙箱 | 数据类型 | 检查阶段 | 预期 bytes | 实际 bytes | 校验结果 |",
+             "| --- | --- | --- | ---: | ---: | --- |"]
+    for field, phase in (("workload_preparation", "迁移前"),
+                         ("post_migration_reads", "迁移后读回后")):
+        for workload in run_info.get(field, []):
+            for kind, artifact in sorted(workload.get("artifacts", {}).items()):
+                matches = artifact.get("size_matches")
+                status = "通过" if matches is True else "失败" if matches is False else "未采集"
+                actual = artifact.get("actual_size_bytes")
+                lines.append(
+                    f"| {workload['sandbox_id']} | {kind} | {phase} | "
+                    f"{artifact['size_bytes']} | {actual if actual is not None else '—'} | {status} |"
+                )
+    return lines
+
+
 def acquisition_summary(events: list[dict], run_info: dict) -> list[str]:
     rows = acquisition_statistics(events, run_info)
     for backend, basis in sorted({(row["backend"], row["byte_basis"]) for row in rows}):
@@ -1206,6 +1225,7 @@ def summarize_run(
         raise TestFailure(f"no journal logs found in {log_dir}")
     events, warnings, counts = read_events(logs)
     acquisition_lines = acquisition_summary(events, run_info)
+    size_lines = workload_size_summary(run_info)
     pipeline, timings, unlinked = correlate_events(events, run_info)
     detected = next(iter(counts["transports"])) if len(counts["transports"]) == 1 else "unknown"
     transport = (
@@ -1218,6 +1238,7 @@ def summarize_run(
         f"run={run_dir.name} transport={transport}",
     ]
     lines.extend(["", *acquisition_lines, ""])
+    lines.extend([*size_lines, ""])
     for field in (
         "status",
         "started_at",
@@ -1430,7 +1451,7 @@ def summarize_run(
                f"并发数：{run_info.get('concurrency', 'unknown')}。", "",
                f"创建来源：`{run_info.get('template_id') or run_info.get('image') or 'unknown'}`；"
                f"资源：`{json.dumps(run_info.get('sandbox_resources', {}), ensure_ascii=False)}`。", "",
-               *acquisition_lines, "", "## 阶段时延", "",
+               *acquisition_lines, "", *size_lines, "", "## 阶段时延", "",
                "单位 ms；缺失阶段不补零。父子阶段及并行阶段不能直接相加。", "",
                "| 节点 | 阶段 | 来源 / 状态 | 样本数 | 平均 | P50 | P95 | 最小 | 最大 |",
                "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |"]

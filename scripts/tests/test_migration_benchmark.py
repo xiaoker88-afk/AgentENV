@@ -512,6 +512,18 @@ class RunnerTests(unittest.TestCase):
                 bench.check_workload_sizes("aenv", "http://gateway", workload)
         self.assertFalse(workload["ok"])
 
+    def test_size_summary_distinguishes_pass_failure_and_missing(self):
+        info = {"workload_preparation": [{"sandbox_id": "s1", "artifacts": {
+            "memory": {"size_bytes": 100, "actual_size_bytes": 100, "size_matches": True}
+        }}], "post_migration_reads": [{"sandbox_id": "s1", "artifacts": {
+            "memory": {"size_bytes": 100, "actual_size_bytes": 50, "size_matches": False},
+            "disk": {"size_bytes": 200}
+        }}]}
+        text = "\n".join(bench.workload_size_summary(info))
+        self.assertIn("迁移前 | 100 | 100 | 通过", text)
+        self.assertIn("迁移后读回后 | 100 | 50 | 失败", text)
+        self.assertIn("迁移后读回后 | 200 | — | 未采集", text)
+
     def test_guest_cache_cleanup_failure_fails_preparation(self):
         def execute(_binary, _gateway, _sandbox, command, **_kwargs):
             return {"ok": "drop_caches" not in command, "duration_ms": 1,
