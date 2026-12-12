@@ -46,6 +46,8 @@ cargo build --release --features p2p-urma --bin p2p-fetch
 
 - `--release`：启用优化，Debug 版本不能用于带宽比较；
 - `--features p2p-urma`：同时编译 URMA 支持；
+- CTP Jetty 的 priority 按本机设备 `priority_info` 自动选择第一个支持 CTP 的项，等价于新版 perftest 不指定 `-O`，不再固定为 0，也不是直接使用 SL 编号。没有 CTP 能力或查询失败时明确报错，不猜测回退值。
+- 此修改需要重新编译并替换两端 `server`；独立带宽测试还需更新两端 `p2p-fetch`。无需修改配置，也无需替换 `uvm-ublk-daemon`。INFO 日志中的 `CTP jetty created with automatically selected priority` 会打印实际 priority。
 - `--bin p2p-fetch`：只构建测试程序。
 
 产物为：

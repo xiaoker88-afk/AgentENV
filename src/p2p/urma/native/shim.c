@@ -22,19 +22,38 @@ static int pointer_error(int fallback)
 
 int aenv_urma_create_ctp_jetty(urma_context_t *context, urma_jfc_t *jfc,
                                uint32_t depth, uint32_t token,
-                               urma_jetty_t **jetty, urma_jfr_t **jfr)
+                               urma_jetty_t **jetty, urma_jfr_t **jfr,
+                               uint8_t *selected_priority)
 {
+    urma_device_attr_t attr = {0};
     urma_jfr_cfg_t jfr_cfg = {0};
     urma_jfs_cfg_t jfs_cfg = {0};
     urma_jetty_cfg_t jetty_cfg = {0};
     int status;
 
     if (context == NULL || jfc == NULL || depth == 0 || jetty == NULL ||
-        jfr == NULL) {
+        jfr == NULL || selected_priority == NULL || context->dev == NULL) {
         return -EINVAL;
     }
     *jetty = NULL;
     *jfr = NULL;
+    *selected_priority = UINT8_MAX;
+    errno = 0;
+    if (urma_query_device(context->dev, &attr) != URMA_SUCCESS) {
+        return pointer_error(-EIO);
+    }
+    /* Match perftest without -O: choose the first CTP-capable entry. The
+     * capability is a bitmask: one priority can support multiple TP types.
+     * Never assume priority 0, or confuse the priority index with its SL. */
+    for (uint32_t i = 0; i < URMA_MAX_PRIORITY_CNT; ++i) {
+        if (attr.dev_cap.priority_info[i].tp_type.bs.ctp) {
+            *selected_priority = (uint8_t)i;
+            break;
+        }
+    }
+    if (*selected_priority == UINT8_MAX) {
+        return -EOPNOTSUPP;
+    }
     jfr_cfg.depth = depth;
     jfr_cfg.trans_mode = URMA_TM_RM;
     jfr_cfg.max_sge = 1;
@@ -50,10 +69,7 @@ int aenv_urma_create_ctp_jetty(urma_context_t *context, urma_jfc_t *jfc,
     jfs_cfg.depth = depth;
     jfs_cfg.flag.bs.multi_path = 1;
     jfs_cfg.trans_mode = URMA_TM_RM;
-    /* CTP is priority 0 in the deployment profile validated by perftest.
-     * Keeping this explicit also supports UMDK releases that predate the
-     * public priority_info capability table. */
-    jfs_cfg.priority = 0;
+    jfs_cfg.priority = *selected_priority;
     jfs_cfg.max_sge = 2;
     jfs_cfg.max_rsge = 1;
     jfs_cfg.rnr_retry = URMA_TYPICAL_RNR_RETRY;

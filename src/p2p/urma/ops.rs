@@ -544,17 +544,27 @@ impl UrmaOps for RealUrmaOps {
             let jfc_ptr = jfc.as_ptr::<ffi::urma_jfc_t>();
             let mut jetty = std::ptr::null_mut();
             let mut jfr = std::ptr::null_mut();
-            Self::check(
-                "aenv_urma_create_ctp_jetty",
-                ffi::aenv_urma_create_ctp_jetty(
-                    ctx_ptr,
-                    jfc_ptr,
-                    64,
-                    JETTY_TOKEN,
-                    &mut jetty,
-                    &mut jfr,
-                ),
-            )?;
+            let mut priority = u8::MAX;
+            let status = ffi::aenv_urma_create_ctp_jetty(
+                ctx_ptr,
+                jfc_ptr,
+                64,
+                JETTY_TOKEN,
+                &mut jetty,
+                &mut jfr,
+                &mut priority,
+            );
+            if status == -libc::EOPNOTSUPP && priority == u8::MAX {
+                return Err(UrmaOpError {
+                    operation: "select CTP priority: device CTP capability unavailable",
+                    status,
+                });
+            }
+            Self::check("aenv_urma_create_ctp_jetty", status)?;
+            tracing::info!(
+                priority,
+                "urma: CTP jetty created with automatically selected priority"
+            );
             let handle = JettyHandle::from_raw(jetty as *mut c_void);
             self.jetty_jfrs.lock().unwrap().insert(handle, JfrPtr(jfr));
             Ok(handle)

@@ -448,6 +448,7 @@ extern "C" {
         token: u32,
         jetty: *mut *mut urma_jetty_t,
         jfr: *mut *mut urma_jfr_t,
+        selected_priority: *mut u8,
     ) -> i32;
     pub fn aenv_urma_free_descriptor(data: *mut u8);
     pub fn aenv_urma_import_ctp(
