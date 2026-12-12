@@ -33,6 +33,7 @@ pub mod helper {
     pub use crate::image::helper::*;
 }
 mod metrics;
+pub mod read_diagnostics;
 pub mod pack_planner;
 pub mod prefetch;
 pub mod startup_manifest;

@@ -123,6 +123,7 @@ pub struct ImageFile {
     num_lbas: AtomicU64,
     pub block_size: u32,
     prefetcher: Option<Prefetcher>,
+    diagnostic_device: Option<PathBuf>,
 }
 
 impl ImageFile {
@@ -138,6 +139,11 @@ impl ImageFile {
         let size = Self::base_size(&initialized.state.base).await?;
         let block_size = DEFAULT_BLOCK_SIZE;
         let num_lbas = size / u64::from(block_size);
+        let diagnostic_device = if crate::read_diagnostics::enabled() {
+            device_key.clone()
+        } else {
+            None
+        };
         image_service
             .submit_bk_downloads(initialized.downloads, device_key)
             .await?;
@@ -153,7 +159,17 @@ impl ImageFile {
             num_lbas: AtomicU64::new(num_lbas),
             block_size,
             prefetcher: initialized.prefetcher,
+            diagnostic_device,
         })
+    }
+
+    fn diagnose_read(&self, offset: u64, len: usize) {
+        if crate::read_diagnostics::enabled() {
+            crate::read_diagnostics::record(serde_json::json!({
+                "kind": "image_probe", "path": self.diagnostic_device,
+                "offset": offset, "bytes": len,
+            }));
+        }
     }
 
     pub fn size_bytes(&self) -> u64 {
@@ -559,16 +575,28 @@ impl ImageFile {
         let local_path = Self::open_localfile_path(&layer).await?;
         let mut opened = if let Some(local_path) = local_path {
             match Self::open_ro_file(&local_path, image_service).await {
-                Ok(file) => OpenedLowerLayer {
-                    file,
-                    download: None,
-                },
+                Ok(file) => {
+                    crate::read_diagnostics::record(serde_json::json!({
+                        "kind": "open", "digest": layer.digest, "index": index,
+                        "route": "local_file", "path": local_path,
+                        "cache_dir": image_service.global_config().cache_config.cache_dir,
+                    }));
+                    OpenedLowerLayer {
+                        file,
+                        download: None,
+                    }
+                }
                 Err(err) if is_not_found(&err) && !layer.uuid.is_empty() => {
                     Self::open_ro_p2p_uuid(image_service, &layer).await?
                 }
                 Err(err) => return Err(err),
             }
         } else {
+            crate::read_diagnostics::record(serde_json::json!({
+                "kind": "open", "digest": layer.digest, "index": index,
+                "route": "remote_candidate", "background": collect_download_requests,
+                "cache_dir": image_service.global_config().cache_config.cache_dir,
+            }));
             Self::open_ro_remote(
                 image_service,
                 repo_blob_url,
@@ -791,6 +819,7 @@ impl VirtualFile for ImageFile {
         // entry is the single place to count foreground in-flight reads for
         // the background-download admission gate.
         let _fg_guard = crate::download_gate::FgReadGuard::new();
+        self.diagnose_read(offset, len);
         let state = self.state.read().await;
         match &state.base {
             ImageFileBase::ReadOnly(file) => file.read_at(offset, len).await,
@@ -800,6 +829,7 @@ impl VirtualFile for ImageFile {
 
     async fn read_at_into(&self, offset: u64, dst: &mut [u8]) -> Result<usize> {
         let _fg_guard = crate::download_gate::FgReadGuard::new();
+        self.diagnose_read(offset, dst.len());
         let state = self.state.read().await;
         match &state.base {
             ImageFileBase::ReadOnly(file) => file.read_at_into(offset, dst).await,
@@ -831,6 +861,7 @@ impl VirtualFile for ImageFile {
             // enter through the ctx variants, so the guard must live inside
             // this async body (created on first poll, dropped on completion).
             let _fg_guard = crate::download_gate::FgReadGuard::new();
+            self.diagnose_read(offset, len);
             let state = self.state.read().await;
             match &state.base {
                 ImageFileBase::ReadOnly(file) => file.read_at_with_ctx(ctx, offset, len).await,
@@ -850,6 +881,7 @@ impl VirtualFile for ImageFile {
             // See `read_at_with_ctx`: one guard per ImageFile read request,
             // including the ublk `read_at_into_with_ctx` entry.
             let _fg_guard = crate::download_gate::FgReadGuard::new();
+            self.diagnose_read(offset, dst.len());
             let state = self.state.read().await;
             match &state.base {
                 ImageFileBase::ReadOnly(file) => file.read_at_into_with_ctx(ctx, offset, dst).await,

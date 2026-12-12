@@ -506,6 +506,18 @@ impl SnapshotManager {
         } else {
             Vec::new()
         };
+        if overlaybd::read_diagnostics::enabled() {
+            for layer in &required_layers {
+                overlaybd::read_diagnostics::record(serde_json::json!({
+                    "kind": "reference", "snapshot_id": snapshot_id.to_string(),
+                    "key": crate::overlaybd::layer_key_from_digest(&layer.digest),
+                    "digest": layer.digest, "layer_bytes": layer.size,
+                    "role": if committed.memory_layers.iter().any(|memory| memory.digest == layer.digest) {
+                        "memory"
+                    } else { "disk" },
+                }));
+            }
+        }
         if let Some(staging) = complete_layers.as_ref() {
             let started = Instant::now();
             let mut downloaded_bytes = 0u64;

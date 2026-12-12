@@ -1000,6 +1000,18 @@ impl FileCacheBackend {
         }
 
         let cache_id = cache_key_digest(&cache_key);
+        if crate::read_diagnostics::enabled() {
+            // Never log the source URL: it may carry credentials or a signature.
+            let digest = cache_key.rsplit('/').next().filter(|name| {
+                name.strip_prefix("sha256:").is_some_and(|hex| {
+                    hex.len() == 64 && hex.chars().all(|ch| ch.is_ascii_hexdigit())
+                })
+            });
+            crate::read_diagnostics::record(serde_json::json!({
+                "kind": "cache_binding", "cache_id": cache_id, "digest": digest,
+                "cache_dir": self.options.cache_dir,
+            }));
+        }
         let mut initial_size = self
             .cached_size_by_store_key(&cache_key)
             .or(source_size)

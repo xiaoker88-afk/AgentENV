@@ -53,6 +53,34 @@ def info():
 
 
 class ReportTests(unittest.TestCase):
+    def test_layer_diagnostics_link_reused_layers_and_separate_cache_probes(self):
+        digest = "sha256:" + "a" * 64
+        key = "overlaybd-layer/v1/" + digest
+        def diagnostic(kind, **fields):
+            return "AENV_LAYER_DIAGNOSTIC " + json.dumps({
+                "schema": "agentenv.layer-read-diagnostic.v1", "kind": kind, **fields
+            })
+        paths = [self.log("gateway", marker()), self.log("node-a", diagnostic(
+            "reference", snapshot_id="snap1", key=key, digest=digest,
+            layer_bytes=104857600, role="memory",
+        )), self.log("node-b-ublk",
+            diagnostic("open", digest=digest, route="local_file"),
+            diagnostic("cache_binding", cache_id="cache1", cache_dir="/memory", digest=digest),
+            diagnostic("cache_probe", cache_id="cache1", cache_dir="/memory", bytes=1048576, fully_cached_before=True),
+            diagnostic("cache_probe", cache_id="cache1", cache_dir="/memory", bytes=2097152, fully_cached_before=False),
+            diagnostic("image_probe", path="/snapshot/memory/image.json", bytes=104857600),
+        ), self.log("node-b", "AENV_P2P_ACQUIRE " + json.dumps({
+            "schema": "agentenv.p2p-acquire.v1", "backend": "urma", "key": key,
+            "status": "ok", "bytes": 2097152, "duration_ms": 1, "byte_basis": "read_completed",
+        }))]
+        events, _, counts = bench.read_events(paths)
+        self.assertEqual(counts["parse_errors"], 0)
+        text = "\n".join(bench.layer_diagnostic_summary(events))
+        self.assertIn("| memory | 100.000 | 2.000 | 1 | 0 | 1.000 | 2.000 |", text)
+        self.assertIn("| /snapshot/memory/image.json | 1 | 100.000 |", text)
+        self.assertEqual(bench.acquisition_statistics(events, info())[0]["category"], "Layer")
+        self.assertIn("未采集", "\n".join(bench.layer_diagnostic_summary([])))
+
     def test_complete_layers_download_is_separate_from_target_oss(self):
         self.log("gateway", marker())
         self.log("node-a", marker(

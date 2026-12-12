@@ -868,6 +868,32 @@ def read_events(log_paths: list[pathlib.Path]) -> tuple[list[dict], list[str], d
                             raise ValueError("invalid duration_ms")
                         events.append(event)
                         continue
+                    if "AENV_LAYER_DIAGNOSTIC " in message:
+                        event = json.JSONDecoder().raw_decode(
+                            message.split("AENV_LAYER_DIAGNOSTIC ", 1)[1].strip()
+                        )[0]
+                        if not isinstance(event, dict):
+                            raise ValueError("invalid Layer diagnostic object")
+                        if event.get("schema") != "agentenv.layer-read-diagnostic.v1":
+                            continue
+                        diagnostic_kind = event.get("kind")
+                        if diagnostic_kind not in ("reference", "open", "cache_binding", "cache_probe", "image_probe"):
+                            raise ValueError("invalid Layer diagnostic kind")
+                        for field in ("bytes", "layer_bytes"):
+                            if field in event and (not isinstance(event[field], int) or event[field] < 0):
+                                raise ValueError("invalid Layer diagnostic byte count")
+                        if diagnostic_kind == "reference" and (
+                            not all(isinstance(event.get(field), str) for field in ("digest", "key", "snapshot_id", "role"))
+                            or "layer_bytes" not in event
+                        ):
+                            raise ValueError("invalid Layer reference")
+                        if diagnostic_kind in ("cache_binding", "cache_probe") and not isinstance(event.get("cache_id"), str):
+                            raise ValueError("invalid cache diagnostic identity")
+                        if diagnostic_kind in ("cache_probe", "image_probe") and "bytes" not in event:
+                            raise ValueError("missing diagnostic request size")
+                        events.append({**event, "node": node, "diagnostic_kind": diagnostic_kind,
+                                       "kind": "mapping" if diagnostic_kind == "reference" else "layer_diagnostic"})
+                        continue
                     if "AENV_OSS_LAYER_READ " in message:
                         event = json.JSONDecoder().raw_decode(
                             message.split("AENV_OSS_LAYER_READ ", 1)[1].strip()
@@ -1139,6 +1165,49 @@ def oss_layer_summary(events: list[dict]) -> list[str]:
             "无事件表示未观测到OSS数据读取；只有确认已替换带埋点的daemon且日志完整，才能据此判断为零。"]
 
 
+def layer_diagnostic_summary(events: list[dict]) -> list[str]:
+    references = {}
+    for event in events:
+        if event.get("diagnostic_kind") == "reference" and event["node"] == "node-a":
+            references.setdefault(event["digest"], event)
+    if not references:
+        return ["Layer来源诊断：未采集（需两侧启用 AENV_LAYER_READ_DIAGNOSTICS=1）。"]
+    bindings = {(e["node"], e.get("cache_dir"), e["cache_id"]): e.get("digest")
+                for e in events if e.get("diagnostic_kind") == "cache_binding"}
+    lines = ["Layer来源诊断（目标端采集窗口，按digest去重；非唯一传输量）", "",
+             "| digest | 类型 | Layer MiB | URMA MiB | 本地层打开次数 | 远端候选次数 | 完整缓存命中请求 MiB | 有缺口请求 MiB |",
+             "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |"]
+    for digest, reference in sorted(references.items()):
+        target = [e for e in events if e["node"] == "node-b"]
+        opens = [e for e in target if e.get("diagnostic_kind") == "open" and e.get("digest") == digest]
+        probes = [e for e in target if e.get("diagnostic_kind") == "cache_probe"
+                  and bindings.get((e["node"], e.get("cache_dir"), e.get("cache_id"))) == digest]
+        transferred = sum(e.get("bytes") or 0 for e in target if e["kind"] == "p2p_acquire"
+                          and e.get("backend") == "urma" and e.get("status") == "ok"
+                          and e.get("key") == reference["key"])
+        lines.append(f"| {digest} | {reference['role']} | {reference['layer_bytes']/1048576:.3f} | "
+                     f"{transferred/1048576:.3f} | {sum(e.get('route') == 'local_file' for e in opens)} | "
+                     f"{sum(e.get('route') == 'remote_candidate' for e in opens)} | "
+                     f"{sum(e['bytes'] for e in probes if e.get('fully_cached_before') is True)/1048576:.3f} | "
+                     f"{sum(e['bytes'] for e in probes if e.get('fully_cached_before') is False)/1048576:.3f} |")
+    lines.append("缓存列是读取前请求范围的状态，含重复读取；有缺口不代表整个请求都下载，不能与URMA字节相加。本地打开次数不等于本地读取字节；远端候选也不代表获取成功。")
+    unmatched = [e for e in events if e["node"] == "node-b" and e.get("diagnostic_kind") == "cache_probe"
+                 and not bindings.get((e["node"], e.get("cache_dir"), e.get("cache_id")))]
+    lines.append(f"未能关联digest的缓存探针：{len(unmatched)}次，"
+                 f"请求量 {sum(e['bytes'] for e in unmatched)/1048576:.3f} MiB（不强行归属本次快照）。")
+    images = {}
+    for event in events:
+        if event["node"] == "node-b" and event.get("diagnostic_kind") == "image_probe":
+            row = images.setdefault(event.get("path") or "未标识设备", [0, 0])
+            row[0] += 1
+            row[1] += event["bytes"]
+    lines += ["", "目标端前台ImageFile读取请求（逻辑请求量，非网络量，包含恢复与cat及其他窗口内设备）", "",
+              "| 设备配置路径 | 请求次数 | 请求 MiB |", "| --- | ---: | ---: |"]
+    for path, (count, size) in sorted(images.items()):
+        lines.append(f"| {path} | {count} | {size/1048576:.3f} |")
+    return lines
+
+
 def acquisition_summary(events: list[dict], run_info: dict) -> list[str]:
     rows = acquisition_statistics(events, run_info)
     for backend, basis in sorted({(row["backend"], row["byte_basis"]) for row in rows}):
@@ -1251,6 +1320,7 @@ def summarize_run(
     acquisition_lines = acquisition_summary(events, run_info)
     size_lines = workload_size_summary(run_info)
     oss_lines = oss_layer_summary(events)
+    diagnostic_lines = layer_diagnostic_summary(events)
     pipeline, timings, unlinked = correlate_events(events, run_info)
     detected = next(iter(counts["transports"])) if len(counts["transports"]) == 1 else "unknown"
     transport = (
@@ -1265,6 +1335,7 @@ def summarize_run(
     lines.extend(["", *acquisition_lines, ""])
     lines.extend([*size_lines, ""])
     lines.extend([*oss_lines, ""])
+    lines.extend([*diagnostic_lines, ""])
     complete = [e for e in pipeline if e.get("stage") == "snapshot_p2p_complete_layers"]
     completion_line = (
         "源端完整层链补齐："
@@ -1485,7 +1556,7 @@ def summarize_run(
                f"并发数：{run_info.get('concurrency', 'unknown')}。", "",
                f"创建来源：`{run_info.get('template_id') or run_info.get('image') or 'unknown'}`；"
                f"资源：`{json.dumps(run_info.get('sandbox_resources', {}), ensure_ascii=False)}`。", "",
-               *acquisition_lines, "", *size_lines, "", *oss_lines, "", completion_line, "", "## 阶段时延", "",
+               *acquisition_lines, "", *size_lines, "", *oss_lines, "", *diagnostic_lines, "", completion_line, "", "## 阶段时延", "",
                "单位 ms；缺失阶段不补零。父子阶段及并行阶段不能直接相加。", "",
                "| 节点 | 阶段 | 来源 / 状态 | 样本数 | 平均 | P50 | P95 | 最小 | 最大 |",
                "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |"]

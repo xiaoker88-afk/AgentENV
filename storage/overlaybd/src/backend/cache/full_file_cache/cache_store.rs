@@ -45,6 +45,20 @@ impl Drop for RefillGuard<'_> {
 }
 
 impl FileCacheBackend {
+    fn diagnose_read(&self, cache_id: &str, ctx: ReadCtx, offset: u64, want: usize) {
+        if !crate::read_diagnostics::enabled() {
+            return;
+        }
+        let cached = self.get_cache_entry(cache_id).is_some_and(|entry| {
+            self.query_refill_range_for(&entry, offset, want as u64, ctx.source_size)
+                .is_none()
+        });
+        crate::read_diagnostics::record(serde_json::json!({
+            "kind": "cache_probe", "cache_id": cache_id, "offset": offset,
+            "bytes": want, "fully_cached_before": cached,
+            "cache_dir": self.options.cache_dir,
+        }));
+    }
     async fn do_preadv2_generic<R: FileReader>(
         &self,
         reader: &R,
@@ -75,6 +89,7 @@ impl FileCacheBackend {
         let allow_refill = active_refills < DEFAULT_MAX_REFILLING;
 
         // Pre-fill: attempt to refill the range if there are holes.
+        self.diagnose_read(cache_id, ctx, offset, want);
         let mut did_prefill = false;
         if self.options.capacity_bytes > 0 && !cache_only && allow_refill {
             if let Some(source) = source {
@@ -206,6 +221,7 @@ impl FileCacheBackend {
         let allow_refill = active_refills < DEFAULT_MAX_REFILLING;
 
         // Pre-fill: attempt to refill the range if there are holes.
+        self.diagnose_read(cache_id, ctx, offset, want);
         let mut did_prefill = false;
         if self.options.capacity_bytes > 0 && !cache_only && allow_refill {
             if let Some(source) = source {

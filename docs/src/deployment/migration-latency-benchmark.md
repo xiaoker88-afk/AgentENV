@@ -734,6 +734,34 @@ python3 scripts/run-migration-test.py --summarize /实际测试目录
 ```
 # 严格 P2P Layer 测试（可选）
 
+## 定位逻辑读取量与URMA字节不一致
+
+临时诊断时，在 A、B 的 `agentenv` systemd override 已有 `[Service]` 中追加：
+
+```ini
+Environment=AENV_LAYER_READ_DIAGNOSTICS=1
+```
+
+保留原有完整发布和严格读取开关。更新两侧 server、目标侧 uvm-ublk-daemon 和
+测试脚本，再 daemon-reload、重启 agentenv。daemon 必须继承该环境变量。
+先只跑并发 1：逐次缓存/设备请求日志会影响性能，不能把该次耗时用于正式对比。
+
+原始日志中的 `AENV_LAYER_DIAGNOSTIC` 包含：完整托管层链引用（包括复用层）、
+本地完整 Layer 成功打开路径、远端打开候选、缓存ID与digest绑定、
+读取前请求范围是否全部已缓存，以及前台ImageFile逻辑请求。
+ImageFile 的普通和 io-uring ctx 两类读取入口均记录；缓存 probes 也覆盖两类入口。
+本次不改变 cat、计时或清理策略，也不增加源端 SHA-256 预读。
+
+summary.md 和 migration-summary.log 仅汇总每个 digest 的 Layer 大小、URMA 字节、
+本地/远端打开次数、缓存完整命中/有缺口的请求量，并列出前台设备请求量。
+缓存和设备列是请求量，不是唯一有效数据量，也不保证请求最终成功；不能与
+URMA/OSS 字节相加。远端候选不等于成功，设备请求量也可能包含恢复和其他沙箱。
+未关联缓存ID不强行映射，缺少埋点不解释为零。
+
+这些日志用于区分“是否根本没向内存镜像请求100MiB”与“请求了但命中本地/缓存”。
+它们不替代文件内容校验；若仍有差额，需要另做实际触碰内容的读取对照。
+诊断结束后仅移除 `AENV_LAYER_READ_DIAGNOSTICS` 配置行并重启，不要删除其他 override。
+
 ## 发布前补齐完整托管层链
 
 源端还需更新 `server`。在 A 执行 `sudo systemctl edit agentenv`，加入：
