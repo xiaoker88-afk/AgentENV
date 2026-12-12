@@ -603,6 +603,28 @@ def sandbox_exec(
         }
 
 
+def check_workload_sizes(aenv_binary: str, gateway: str, workload: dict) -> None:
+    """Metadata-only validation, called outside migration/read batch timers."""
+    for artifact in workload.get("artifacts", {}).values():
+        result = sandbox_exec(
+            aenv_binary, gateway, workload["sandbox_id"],
+            f"stat -c %s {shlex.quote(artifact['path'])}",
+        )
+        try:
+            actual = int(result["stdout"].strip()) if result["ok"] else None
+        except ValueError:
+            actual = None
+        artifact["actual_size_bytes"] = actual
+        artifact["size_matches"] = actual == artifact["size_bytes"]
+        if not artifact["size_matches"]:
+            workload["ok"] = False
+            raise TestFailure(
+                f"workload size mismatch: sandbox={workload['sandbox_id']} "
+                f"path={artifact['path']} expected={artifact['size_bytes']} actual={actual}; "
+                f"{result['stderr']}"
+            )
+
+
 def prepare_workload(
     aenv_binary: str,
     gateway: str,
@@ -1639,6 +1661,9 @@ def main() -> int:
                 raise TestFailure(
                     f"workload preparation failed in {len(failed)} of {len(sandbox_ids)} sandboxes"
                 )
+            for workload in run_info["workload_preparation"]:
+                check_workload_sizes(args.aenv_binary, args.gateway, workload)
+            write_run_info(run_info_path, run_info)
         # Exclude image creation and its URMA traffic from migration statistics.
         for label, (target, unit) in hosts.items():
             cursors[label] = journal_cursor(target, unit, label)
@@ -1691,6 +1716,11 @@ def main() -> int:
             run_info["post_migration_read_batch_duration_ms"] = round(
                 (time.monotonic() - verify_started) * 1000, 3
             )
+            # Check after ALL reads finish: stat RPCs must not inflate even the
+            # batch read timer or warm guest metadata before the measured cat.
+            for workload in run_info["post_migration_reads"]:
+                check_workload_sizes(args.aenv_binary, args.gateway, workload)
+            write_run_info(run_info_path, run_info)
             failed = [result for result in run_info["post_migration_reads"] if not result["ok"]]
             if failed:
                 raise TestFailure(

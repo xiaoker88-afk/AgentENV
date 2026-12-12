@@ -494,6 +494,24 @@ class RunnerTests(unittest.TestCase):
         self.assertIsNone(verified["artifacts"]["memory"]["checksum_matches"])
         self.assertEqual(verified["artifacts"]["disk"]["read_operation"], "cat")
 
+    def test_workload_size_check_records_actual_size_and_rejects_mismatch(self):
+        workload = {"sandbox_id": "s1", "ok": True, "artifacts": {
+            "memory": {"path": "/dev/shm/workload", "size_bytes": 104857600}
+        }}
+        with mock.patch.object(bench, "sandbox_exec", return_value={
+            "ok": True, "stdout": "104857600\n", "stderr": ""
+        }) as execute:
+            bench.check_workload_sizes("aenv", "http://gateway", workload)
+        self.assertEqual(execute.call_args.args[3], "stat -c %s /dev/shm/workload")
+        self.assertTrue(workload["artifacts"]["memory"]["size_matches"])
+        self.assertEqual(workload["artifacts"]["memory"]["actual_size_bytes"], 104857600)
+        for output in ("0\n", "invalid", ""):
+            with mock.patch.object(bench, "sandbox_exec", return_value={
+                "ok": True, "stdout": output, "stderr": ""
+            }), self.assertRaisesRegex(bench.TestFailure, "workload size mismatch"):
+                bench.check_workload_sizes("aenv", "http://gateway", workload)
+        self.assertFalse(workload["ok"])
+
     def test_guest_cache_cleanup_failure_fails_preparation(self):
         def execute(_binary, _gateway, _sandbox, command, **_kwargs):
             return {"ok": "drop_caches" not in command, "duration_ms": 1,
