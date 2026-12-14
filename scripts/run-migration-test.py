@@ -86,7 +86,7 @@ def parse_args() -> argparse.Namespace:
     parser.set_defaults(clear_target_cache=True)
     parser.add_argument(
         "--verify-sha256", action="store_true",
-        help="diagnostic: hash source before migration and target after timed cat; exclude SHA time from migration/read timings",
+        help="diagnostic: hash source before migration and target after timed dd; exclude SHA time from migration/read timings",
     )
     parser.add_argument(
         "--ublk-log-path",
@@ -695,6 +695,7 @@ def verify_workload(
     gateway: str,
     sandbox_id: str,
     expected: dict,
+    migration_started_ns: int | None = None,
 ) -> dict:
     verified = {"sandbox_id": sandbox_id, "ok": True, "artifacts": {}}
     for kind, before in expected.get("artifacts", {}).items():
@@ -702,23 +703,43 @@ def verify_workload(
             aenv_binary,
             gateway,
             sandbox_id,
-            f"cat {shlex.quote(before['path'])} > /dev/null",
+            f"LC_ALL=C dd if={shlex.quote(before['path'])} of=/dev/null bs=1048576",
         )
+        completed_ns = time.monotonic_ns()
+        # GNU and BusyBox dd report actual copied bytes on stderr. Fail closed
+        # if statistics are absent: a successful exit alone is insufficient.
+        stderr = result["stderr"]
+        if isinstance(stderr, bytes):  # TimeoutExpired can retain byte output.
+            stderr = stderr.decode("utf-8", errors="replace")
+        counts = re.findall(r"(?m)^([0-9]+) bytes\b", stderr)
+        actual = int(counts[-1]) if counts else None
+        read_matches = actual == before["size_bytes"]
+        read_ok = result["ok"] and read_matches
         duration_ms = result["duration_ms"]
         artifact = {
+            **result,
             "path": before["path"],
             "size_bytes": before["size_bytes"],
-            "read_operation": "cat",
+            "read_operation": "dd",
+            "actual_read_bytes": actual,
+            "read_bytes_match": read_matches,
+            "ok": read_ok,
+            "migration_to_read_complete_ms": round(
+                (completed_ns - migration_started_ns) / 1_000_000, 3
+            ) if migration_started_ns is not None and read_ok else None,
             "checksum_matches": None,
             "throughput_mib_s": round(
-                before["size_bytes"] / (1024 * 1024) / (duration_ms / 1000), 3
+                actual / (1024 * 1024) / (duration_ms / 1000), 3
             )
-            if duration_ms > 0
+            if read_ok and duration_ms > 0
             else None,
-            **result,
         }
+        if not read_matches:
+            artifact["read_error"] = (
+                f"dd byte count mismatch or missing: expected={before['size_bytes']} actual={actual}"
+            )
         verified["artifacts"][kind] = artifact
-        if not result["ok"]:
+        if not read_ok:
             verified["ok"] = False
     return verified
 
@@ -760,6 +781,7 @@ def migrate_sandbox(
     target_node: str,
     sandbox_id: str,
 ) -> dict:
+    started_ns = time.monotonic_ns()
     result = http_request(
         "POST",
         f"{gateway.rstrip('/')}/sandboxes/{sandbox_id}/migrate",
@@ -768,6 +790,7 @@ def migrate_sandbox(
         timeout=360,
     )
     result["sandbox_id"] = sandbox_id
+    result["migration_started_monotonic_ns"] = started_ns
     return result
 
 
@@ -947,7 +970,7 @@ def read_events(log_paths: list[pathlib.Path], *, after_cursor: str | None = Non
                         )[0]
                         if not isinstance(event, dict):
                             raise ValueError("invalid P2P acquisition object")
-                        if event.get("schema") != "agentenv.p2p-acquire.v1":
+                        if event.get("schema") not in ("agentenv.p2p-acquire.v1", "agentenv.p2p-acquire.v2"):
                             continue
                         duration = float(event["duration_ms"])
                         size = event.get("bytes")
@@ -957,6 +980,14 @@ def read_events(log_paths: list[pathlib.Path], *, after_cursor: str | None = Non
                                 or event.get("backend") not in ("urma", "iroh")
                                 or not isinstance(event.get("key"), str)):
                             raise ValueError("invalid P2P acquisition record")
+                        if event["schema"] == "agentenv.p2p-acquire.v2":
+                            start, end = event.get("start_ns"), event.get("end_ns")
+                            if (not isinstance(event.get("clock_id"), str) or not event["clock_id"]
+                                    or type(start) is not int or type(end) is not int
+                                    or start < 0 or end < start
+                                    or not math.isclose(duration, (end - start) / 1_000_000,
+                                                        rel_tol=1e-6, abs_tol=0.000001)):
+                                raise ValueError("invalid P2P acquisition interval")
                         events.append({**event, "node": node, "kind": "p2p_acquire",
                                        "duration_ms": duration})
                         continue
@@ -1123,12 +1154,7 @@ def correlate_events(events: list[dict], run_info: dict) -> tuple[list[dict], li
     return pipeline, timings, unlinked
 
 
-def acquisition_statistics(events: list[dict], run_info: dict) -> list[dict]:
-    """Count receiver operations once, never fan out shared keys per sandbox.
-
-    This intentionally covers the target collection window, including background
-    work and the drain interval. It is not a per-sandbox or NIC traffic counter.
-    """
+def categorized_acquisitions(events: list[dict], run_info: dict) -> list[dict]:
     pipeline, _, _ = correlate_events(events, run_info)
     snapshots = {event.get("snapshot_id") for event in pipeline if event.get("snapshot_id")}
     for result in run_info.get("migrations", []):
@@ -1141,7 +1167,7 @@ def acquisition_statistics(events: list[dict], run_info: dict) -> list[dict]:
             pass
     keys = {event.get("key") for event in events
             if event["kind"] == "mapping" and event.get("snapshot_id") in snapshots}
-    grouped = {}
+    records = []
     for event in events:
         if event["kind"] != "p2p_acquire" or event["node"] != "node-b":
             continue
@@ -1149,6 +1175,15 @@ def acquisition_statistics(events: list[dict], run_info: dict) -> list[dict]:
         match = SNAPSHOT_KEY.match(key)
         linked = (match is not None and match[1] in snapshots) or key in keys
         category = ("固定文件" if match else "Layer") if linked else "未关联本轮Artifact"
+        records.append({**event, "category": category})
+    return records
+
+
+def acquisition_statistics(events: list[dict], run_info: dict) -> list[dict]:
+    """Count target operations once; shared keys are never fanned out."""
+    grouped = {}
+    for event in categorized_acquisitions(events, run_info):
+        category = event["category"]
         identity = (event["backend"], event["byte_basis"], category)
         row = grouped.setdefault(identity, {
             "backend": identity[0], "byte_basis": identity[1], "category": category,
@@ -1167,6 +1202,81 @@ def acquisition_statistics(events: list[dict], run_info: dict) -> list[dict]:
         else:
             row["errors"] += 1
     return [grouped[key] for key in sorted(grouped)]
+
+
+def interval_union_ns(intervals: list[tuple[int, int]]) -> int:
+    total, right = 0, 0
+    for start, end in sorted(intervals):
+        total += max(0, end - max(start, right))
+        right = max(right, end)
+    return total
+
+
+def active_throughput_statistics(records: list[dict]) -> list[dict]:
+    grouped = defaultdict(list)
+    for event in records:
+        if event["category"] != "未关联本轮Artifact":
+            grouped[event["backend"]].append(event)
+    rows = []
+    for backend, operations in sorted(grouped.items()):
+        domains = {(e["node"], e.get("clock_id")) for e in operations}
+        timed = [e for e in operations if e.get("schema") == "agentenv.p2p-acquire.v2"]
+        intervals = [(e["start_ns"], e["end_ns"]) for e in timed]
+        active_ns = interval_union_ns(intervals) if len(domains) == 1 and len(timed) == len(operations) else None
+        errors = sum(e["status"] != "ok" for e in operations)
+        unknown = sum(e.get("bytes") is None for e in operations)
+        size = sum(e.get("bytes") or 0 for e in operations if e["status"] == "ok")
+        reasons = []
+        if active_ns is None:
+            reasons.append("缺少区间或跨进程时钟，需更新server重跑")
+        elif active_ns == 0:
+            reasons.append("活跃时间为零")
+        if errors or unknown:
+            reasons.append("存在失败或未知字节，吞吐不完整")
+        if backend == "iroh" and any(e.get("byte_basis") != "store_growth_deduplicated" for e in operations):
+            reasons.append("旧Iroh字节统计未并发去重")
+        rate = size / 1048576 / (active_ns / 1e9) if not reasons else None
+        rows.append({"backend": backend, "bytes": size, "operations": len(operations),
+                     "errors": errors, "unknown_bytes": unknown,
+                     "active_ms": active_ns / 1e6 if active_ns is not None else None,
+                     "throughput_mib_s": rate,
+                     "status": "; ".join(reasons) if reasons else "有效"})
+    return rows
+
+
+def acquisition_identity(event: dict) -> tuple:
+    return tuple(event.get(k) for k in ("node", "backend", "clock_id", "start_ns", "end_ns", "key"))
+
+
+def active_throughput_summary(events: list[dict], run_info: dict, sha_events: list[dict], sha_found: bool) -> list[str]:
+    records = categorized_acquisitions(events, run_info)
+    sha_ids = {acquisition_identity(e) for e in sha_events
+               if e["kind"] == "p2p_acquire" and e.get("schema") == "agentenv.p2p-acquire.v2"}
+    primary = [e for e in records if acquisition_identity(e) not in sha_ids]
+    phases = [("迁移及读回（含SHA前其他操作）", primary)]
+    if run_info.get("verify_sha256"):
+        phases.append(("独立SHA诊断及收尾", [e for e in records if acquisition_identity(e) in sha_ids]))
+    lines = ["P2P 活跃期有效吞吐（排除后续HTTP交付）", "",
+             "| 采集阶段 | 后端 | 成功有效 MiB | 操作数/失败数 | 活跃并集 ms | 吞吐 MiB/s | 状态 |",
+             "| --- | --- | ---: | ---: | ---: | ---: | --- |"]
+    for phase, subset in phases:
+        rows = active_throughput_statistics(subset)
+        for row in rows:
+            rate, status = row["throughput_mib_s"], row["status"]
+            if run_info.get("verify_sha256") and not sha_found:
+                rate, status = None, "SHA窗口边界缺失，不能隔离诊断流量"
+            active = row["active_ms"]
+            lines.append(f"| {phase} | {row['backend']} | {row['bytes']/1048576:.3f} | "
+                         f"{row['operations']}/{row['errors']} | "
+                         f"{f'{active:.3f}' if active is not None else '—'} | "
+                         f"{f'{rate:.3f}' if rate is not None else '—'} | {status} |")
+        if not rows:
+            lines.append(f"| {phase} | — | — | — | — | — | 未观测到关联的P2P获取，不补零 |")
+    lines += ["", "吞吐=成功获取有效字节/获取操作时间区间并集；重叠只计一次，空档不计入。"
+              "仅统计关联本轮快照的目标端操作；跨进程时钟、失败、未知字节和旧日志不生成有效带宽。"
+              "URMA是完成READ有效载荷；Iroh是同blob并发去重后的新增验证数据，含校验/存储。"
+              "二者均不含后续HTTP导出，仍属于后端有效吞吐，不是网卡线速或纯链路带宽。"]
+    return lines
 
 
 def workload_size_summary(run_info: dict) -> list[str]:
@@ -1251,20 +1361,21 @@ def acquisition_summary(events: list[dict], run_info: dict) -> list[str]:
                      **{name: sum(row[name] for row in samples) for name in (
                          "successes", "errors", "bytes", "unknown_bytes",
                          "success_duration_ms", "duration_ms")}})
-    scope = "迁移、cat、独立SHA诊断及1秒收尾" if run_info.get("verify_sha256") else "迁移、迁移后读回及1秒收尾"
+    scope = "迁移、读回、独立SHA诊断及1秒收尾" if run_info.get("verify_sha256") else "迁移、迁移后读回及1秒收尾"
     lines = ["## 目标端 P2P 获取累计结果", "",
              f"范围：本轮目标端日志窗口（{scope}）；共享Artifact不按沙箱重复展开，实际重复操作仍累加。未关联记录单列，不冒充本轮迁移流量。", "",
              "| 后端 | 数据类别 | 字节口径 | 成功/失败次数 | 成功字节合计 MiB | 字节未知的成功次数 | 成功操作累计 ms | 全部操作累计 ms |",
              "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |"]
     for row in rows:
-        basis = {"read_completed": "完成READ有效载荷", "store_growth": "FsStore新增验证字节观测"}.get(row["byte_basis"], row["byte_basis"])
+        basis = {"read_completed": "完成READ有效载荷", "store_growth": "FsStore新增验证字节观测（旧）",
+                 "store_growth_deduplicated": "FsStore新增验证字节（并发去重）"}.get(row["byte_basis"], row["byte_basis"])
         lines.append(f"| {row['backend']} | {row['category']} | {basis} | "
                      f"{row['successes']}/{row['errors']} | {row['bytes'] / 1048576:.3f} | "
                      f"{row['unknown_bytes']} | {row['success_duration_ms']:.3f} | {row['duration_ms']:.3f} |")
     if not rows:
         lines.append("| — | 未采集到新埋点，不代表零传输 | — | — | — | — | — | — |")
     lines += ["", "URMA耗时包含连接/导入及READ完成等待，不含Buffer租赁和后续HTTP交付；Iroh耗时为Downloader执行（含校验/存储，不含后续导出）。并发耗时是操作加和，不是墙钟或纯网络时间。",
-              "Iroh字节是下载前后FsStore验证数据增量，不是网卡字节；缓存命中可为0，重叠并发请求可能重复观测同一增量。本地直接命中不产生远端获取记录。失败的部分传输、重试重复字节和协议开销未完整计量，不能据此计算真实网络带宽。"]
+              "Iroh新埋点按同blob并发组累计FsStore新增验证数据，避免重复计数；旧store_growth未去重，只保留观测值、不计算带宽。缓存命中可为0，本地直接命中不产生远端获取记录。失败的部分传输、重试重复字节和协议开销未完整计量，不能据此计算网卡线速。"]
     return lines
 
 
@@ -1272,7 +1383,7 @@ def sha256_summary(run_info: dict, phase_events: list[dict], cursor_found: bool)
     if not run_info.get("verify_sha256"):
         return []
     targets = {row["sandbox_id"]: row for row in run_info.get("sha256_verification", [])}
-    lines = ["SHA-256 内容对照（独立诊断，不计入迁移及cat耗时）", "",
+    lines = ["SHA-256 内容对照（独立诊断，不计入迁移及读回耗时）", "",
              "| 沙箱 | 类型 | 源端SHA ms | 目标端SHA ms | 内容一致 |",
              "| --- | --- | ---: | ---: | --- |"]
     for workload in run_info.get("workload_preparation", []):
@@ -1283,13 +1394,33 @@ def sha256_summary(run_info: dict, phase_events: list[dict], cursor_found: bool)
             lines.append(f"| {workload['sandbox_id']} | {kind} | {source['duration_ms']} | "
                          f"{target.get('duration_ms', '—')} | {status} |")
     if cursor_found:
-        reads = [e for e in phase_events if e["kind"] == "p2p_acquire" and e.get("backend") == "urma"]
-        size = sum(e.get("bytes") or 0 for e in reads if e.get("status") == "ok")
-        lines.append(f"SHA对照采集窗口：URMA成功返回 {size/1048576:.3f} MiB，"
-                     f"操作累计耗时 {sum(e['duration_ms'] for e in reads):.3f} ms。")
+        reads = [e for e in phase_events if e["kind"] == "p2p_acquire"]
+        for backend in sorted({e["backend"] for e in reads}):
+            subset = [e for e in reads if e["backend"] == backend]
+            size = sum(e.get("bytes") or 0 for e in subset if e.get("status") == "ok")
+            lines.append(f"SHA对照采集窗口：{backend.upper()}成功返回 {size/1048576:.3f} MiB，"
+                         f"操作累计耗时 {sum(e['duration_ms'] for e in subset):.3f} ms。")
     else:
-        lines.append("SHA对照采集窗口：未找到目标端journal边界，不能判断新增URMA字节。")
-    lines.append("该窗口是全窗口统计的子集，不能重复相加；含SHA及采集收尾，可能包含其他任务或延迟日志。源端哈希在迁移前执行，目标端哈希在所有cat计时结束后执行，均会实际读取文件内容。")
+        lines.append("SHA对照采集窗口：未找到目标端journal边界，不能判断新增P2P字节。")
+    lines.append("该窗口是全窗口统计的子集，不能重复相加；含SHA及采集收尾，可能包含其他任务或延迟日志。源端哈希在迁移前执行，目标端哈希在所有读回计时结束后执行，均会实际读取文件内容。")
+    return lines
+
+
+def read_completion_summary(run_info: dict) -> list[str]:
+    lines = ["迁移请求至文件读回完成（不含独立SHA校验）", "",
+             "| 沙箱 | 类型 | 预期 bytes | 实际读回 bytes | 字节校验 | 总时延 ms |",
+             "| --- | --- | ---: | ---: | --- | ---: |"]
+    for read in run_info.get("post_migration_reads", []):
+        for kind, artifact in read.get("artifacts", {}).items():
+            matches = artifact.get("read_bytes_match")
+            status = "通过" if matches is True else "失败" if matches is False else "未采集"
+            total = artifact.get("migration_to_read_complete_ms")
+            lines.append(f"| {read['sandbox_id']} | {kind} | {artifact['size_bytes']} | "
+                         f"{artifact.get('actual_read_bytes', '—')} | {status} | "
+                         f"{total if total is not None else '—'} |")
+    lines += ["", "总时延从该沙箱发出迁移HTTP请求前开始，至其读回命令返回为止，包含迁移、等待和命令开销。"
+              "当前流程先等待全部迁移成功，再并发读回；同一沙箱先读memory再读disk。"
+              "失败读取不报告成功总时延；旧日志未采集的字段不补算。"]
     return lines
 
 
@@ -1388,8 +1519,9 @@ def summarize_run(
         sha_events, _, sha_counts = read_events([target_journal], after_cursor=run_info["sha256_target_cursor"])
         sha_cursor_found = sha_counts["cursor_found"]
     sha_lines = sha256_summary(run_info, sha_events, sha_cursor_found)
+    throughput_lines = active_throughput_summary(events, run_info, sha_events, sha_cursor_found)
     if run_info.get("verify_sha256"):
-        acquisition_lines += ["注意：本次全窗口字节包含独立SHA-256诊断；迁移与cat耗时不包含SHA，不能把窗口总流量仅归为迁移/cat。"]
+        acquisition_lines += ["注意：本次全窗口字节包含独立SHA-256诊断；迁移与读回耗时不包含SHA，不能把窗口总流量仅归为迁移/读回。"]
     pipeline, timings, unlinked = correlate_events(events, run_info)
     detected = next(iter(counts["transports"])) if len(counts["transports"]) == 1 else "unknown"
     transport = (
@@ -1401,11 +1533,13 @@ def summarize_run(
         "AgentENV migration report v2 (milliseconds)",
         f"run={run_dir.name} transport={transport}",
     ]
+    lines.extend(["", *throughput_lines, ""])
     lines.extend(["", *acquisition_lines, ""])
     lines.extend([*size_lines, ""])
     lines.extend([*oss_lines, ""])
     lines.extend([*diagnostic_lines, ""])
     lines.extend([*sha_lines, ""])
+    lines.extend([*read_completion_summary(run_info), ""])
     complete = [e for e in pipeline if e.get("stage") == "snapshot_p2p_complete_layers"]
     completion_line = (
         "源端完整层链补齐："
@@ -1430,6 +1564,7 @@ def summarize_run(
         "creation_batch_duration_ms",
         "migration_batch_duration_ms",
         "post_migration_read_batch_duration_ms",
+        "migration_to_read_batch_duration_ms",
         "journal_scope",
         "ublk_log_path",
         "hosts",
@@ -1652,8 +1787,8 @@ def summarize_run(
             f"{row['n']} | {row['mean']:.3f} | {row['p50']:.3f} | {row['p95']:.3f} | "
             f"{row['min']:.3f} | {row['max']:.3f} |"
         )
-    summary += ["", "## 迁移后读取吞吐", "",
-                "这是逻辑文件大小除以整次 aenv exec/cat 耗时，包含命令开销，不能当作网卡带宽。失败读取不计入吞吐。", "",
+    summary += ["", *throughput_lines, "", "## 迁移后读取吞吐", "",
+                "新运行采用dd实际读回字节数除以整次aenv exec/dd耗时，包含命令开销，不能当作网卡带宽。失败读取不计入吞吐；旧日志保留原读取口径。", "",
                 "| 沙箱 | 数据类型 | MiB | 耗时 ms | 有效吞吐 MiB/s | 状态 |",
                 "| --- | --- | ---: | ---: | ---: | --- |"]
     sizes, durations = [], []
@@ -1673,6 +1808,7 @@ def summarize_run(
         summary += ["", f"成功读取合计 {sum(sizes) / 1048576:.3f} MiB；"
                     f"合并字节 / 累计读取耗时：{sum(sizes) / 1048576 / (sum(durations) / 1000):.3f} MiB/s。"
                     "并发情况下此值不是整批墙钟吞吐。"]
+    summary += ["", *read_completion_summary(run_info)]
     summary += ["", "## 已观测的 Layer 传输", "",
                 "覆盖整个日志窗口；可能包含重复 range，不能视为唯一数据量。未采集到事件不代表没有传输。", "",
                 "| 节点 | 读取路径 | 来源 | 状态 | range 数 | MiB | 累计操作耗时 ms | MiB/s（字节/累计耗时） |",
@@ -1682,7 +1818,7 @@ def summarize_run(
                        f"{row['ranges']} | {row['bytes'] / 1048576:.3f} | {row['duration_ms']:.3f} | "
                        f"{row['throughput_mib_s']:.3f} |")
     summary += ["", "## 说明", "",
-                "准备阶段不计算 SHA-256；新运行在源 guest 写完数据后 sync 并清理 page cache，清理失败会使准备失败。"
+                "仅指定 --verify-sha256 时独立计算 SHA-256；新运行在源 guest 写完数据及可选哈希后 sync 并清理 page cache，清理失败会使准备失败。"
                 "内存 workload 位于 tmpfs，清缓存不会删除该数据。未指定 --verify-sha256 时不验证内容哈希一致性。", "",
                 "旧日志重新汇总时不会补做缓存清理，应以 run-info.json 中准备记录为准。", "",
                 f"详细报告：`{output.name}`；时间线：`migration-timeline.log`；原始日志：`{log_dir.name}/`。"]
@@ -1754,7 +1890,7 @@ def main() -> int:
             "disk_mib": args.disk_workload_mib,
             "memory_path": WORKLOAD_PATHS["memory"],
             "disk_path": WORKLOAD_PATHS["disk"],
-            "read_operation": "cat",
+            "read_operation": "dd",
         },
         "creations": [],
         "workload_preparation": [],
@@ -1874,7 +2010,7 @@ def main() -> int:
             ublk_offsets[label] = remote_file_size(target, args.ublk_log_path, f"{label} ublk log")
         run_info["journal_scope"] = "migration, post-migration reads, plus 1s drain"
         if args.verify_sha256:
-            run_info["journal_scope"] = "migration, timed cat, separate SHA-256 diagnostic, plus 1s drain"
+            run_info["journal_scope"] = "migration, timed dd, separate SHA-256 diagnostic, plus 1s drain"
         print(f"[migrate] submitting {len(sandbox_ids)} concurrent migrations", flush=True)
         migration_started = time.monotonic()
         with concurrent.futures.ThreadPoolExecutor(max_workers=args.concurrency) as executor:
@@ -1897,9 +2033,13 @@ def main() -> int:
                 f"{len(failed)} of {len(sandbox_ids)} migrations failed; see per-sandbox results"
             )
         if run_info["workload_preparation"]:
-            print("[verify] reading migrated bytes with cat to /dev/null", flush=True)
+            print("[verify] reading migrated bytes with dd to /dev/null and checking byte counts", flush=True)
             expected = {
                 result["sandbox_id"]: result for result in run_info["workload_preparation"]
+            }
+            migration_starts = {
+                result["sandbox_id"]: result.get("migration_started_monotonic_ns")
+                for result in run_info["migrations"]
             }
             verify_started = time.monotonic()
             with concurrent.futures.ThreadPoolExecutor(max_workers=args.concurrency) as executor:
@@ -1910,6 +2050,7 @@ def main() -> int:
                         args.gateway,
                         sandbox_id,
                         expected[sandbox_id],
+                        migration_starts[sandbox_id],
                     )
                     for sandbox_id in sandbox_ids
                 ]
@@ -1917,11 +2058,15 @@ def main() -> int:
                     run_info["post_migration_reads"].append(future.result())
                     write_run_info(run_info_path, run_info)
             run_info["post_migration_reads"].sort(key=lambda result: result["sandbox_id"])
+            reads_finished = time.monotonic()
             run_info["post_migration_read_batch_duration_ms"] = round(
-                (time.monotonic() - verify_started) * 1000, 3
+                (reads_finished - verify_started) * 1000, 3
+            )
+            run_info["migration_to_read_batch_duration_ms"] = round(
+                (reads_finished - migration_started) * 1000, 3
             )
             # Check after ALL reads finish: stat RPCs must not inflate even the
-            # batch read timer or warm guest metadata before the measured cat.
+            # batch read timer or warm guest metadata before the measured dd.
             for workload in run_info["post_migration_reads"]:
                 check_workload_sizes(args.aenv_binary, args.gateway, workload)
             write_run_info(run_info_path, run_info)
@@ -1932,10 +2077,10 @@ def main() -> int:
                     f"{len(sandbox_ids)} sandboxes"
                 )
             if args.verify_sha256:
-                # The migration and cat timers have BOTH stopped. Use B's own
+                # The migration and dd timers have BOTH stopped. Use B's own
                 # journal cursor, not cross-host wall clocks, to delimit SHA traffic.
                 run_info["sha256_target_cursor"] = journal_cursor(args.target_ssh, args.runtime_unit, "SHA-256 boundary")
-                print("[sha256] checking target content outside migration/cat timers", flush=True)
+                print("[sha256] checking target content outside migration/dd timers", flush=True)
                 with concurrent.futures.ThreadPoolExecutor(max_workers=args.concurrency) as executor:
                     futures = [executor.submit(hash_workload, args.aenv_binary, args.gateway,
                                                expected[sandbox_id], expected[sandbox_id]["sha256"])

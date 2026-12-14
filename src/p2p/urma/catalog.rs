@@ -670,7 +670,7 @@ async fn handle_request(
     request_and_scheduled: (CatalogRequest, std::time::Instant),
 ) {
     let (request, scheduled) = request_and_scheduled;
-    tracing::info!(key = %request.key, stage = "catalog_server_spawn_wait", duration_ms = scheduled.elapsed().as_secs_f64() * 1000.0, "urma stage timing");
+    tracing::debug!(key = %request.key, stage = "catalog_server_spawn_wait", duration_ms = scheduled.elapsed().as_secs_f64() * 1000.0, "urma stage timing");
     let import_timer = StageTimer::start(&request.key, "catalog_server_import_client");
     // Import the requester's jetty once per client (RM is connectionless,
     // every SEND carries its target).

@@ -137,11 +137,29 @@ sandbox 归属时，仅采用节点级统计。
 
 新增 `snapshot_p2p_prepare` 表示并行准备阶段（best effort），URMA 的 `prepare_register_segment` 表示实际注册耗时。`snapshot_repository_publish` 与准备阶段重叠，不能相加；`snapshot_p2p_publish` 现在主要表示提交后的剩余发布耗时。观察 `source_snapshot` 总耗时确认优化效果。需要更新 A 端 server，B 端不需要为此改变恢复协议。
 
+### P2P 活跃期吞吐统计
+
+`migration-summary.log` 与 `summary.md` 增加“P2P 活跃期有效吞吐”表，URMA 和 Iroh 使用相同公式：成功获取有效字节 / 获取操作时间区间的并集长度。并发操作的重叠时间只计一次，无获取操作的空档不计入；不是逐操作耗时直接相加。原有迁移 API、dd 读回、请求至读回完成总时延以及各 migration/restore 阶段时延均保留。
+
+两侧 server 需更新：新 `agentenv.p2p-acquire.v2` 埋点记录 `clock_id`、`start_ns`、`end_ns`、有效字节和状态，每次获取仍只输出一条 INFO。时间来自目标 server 进程共享的单调时钟；进程重启会更换 clock_id，跨时钟日志不会直接合并成带宽。URMA 计时覆盖一个 READ window 的连接、导入、提交和完成等待，不含 buffer 租赁、复制和后续 HTTP；Iroh 覆盖 Downloader 执行（含校验和存储），不含后续导出。两者是后端有效吞吐，不是纯链路或网卡带宽。
+
+Iroh 对同 blob 的并发下载共享“整个 blob 已验证字节”的高水位，采样时加锁、下载不串行化，避免两个重叠请求把相同 store 增量算两次；并发组全部退出后删除采样状态，下次重新建立缓存基线。字节口径标为 `store_growth_deduplicated`，不计协议、重传及重复收到但未形成新增缓存的字节；URMA 则计完成 READ 的有效载荷，允许真实重复 READ 累加。两种后端字节语义仍不同，报告明确标注。
+
+仅关联本轮快照的目标端操作进入主要吞吐表，未关联项仍在累计观测表单列。指定 `--verify-sha256` 时，利用目标端 journal cursor 把独立 SHA 诊断及收尾窗口单列，主指标排除该窗口；它是按日志完成事件划分的采集窗口，不强行归因跨边界的并发后台请求。旧日志没有区间、Iroh 未去重、SHA 边界缺失、存在失败或未知字节时显示原因，不伪造有效带宽。
+
+日志精简：逐 range 的 HTTP 接收明细改为 TRACE，URMA catalog 成功子步骤改为 DEBUG；获取累计所需的 v2 记录仍为 INFO，错误和 migration 阶段记录保留。要精简 daemon 日志需重建并替换两侧 `uvm-ublk-daemon`；要获得区间和 Iroh 去重统计需重建并替换两侧 server，Gateway 无需改动。脚本使用 INFO 采集即可。
+
+验证命令：`python3 -m unittest discover -s scripts/tests -p 'test_migration_benchmark.py' -v`；Rust 构建环境中还需执行 `cargo test -p agentenv --lib p2p::acquire::tests`、`make fmt`、`make clippy` 及 Iroh/URMA 两节点实测。旧 summary 重新生成不能补出不存在的单调区间。
+
 ### 迁移后的读回计时
 
-迁移后在沙箱内执行 `cat <文件> > /dev/null`，避免哈希计算及文件内容经 API 输出影响读取计时。`workload.read_operation` 为 `cat`，结果中的 `checksum_matches` 为 null，文本报告显示 `not_checked`。成功仅表示读取命令成功，不表示内容一致；文件字节数采用准备阶段记录的预期大小。
+迁移后在沙箱内执行 `LC_ALL=C dd if=<文件> of=/dev/null bs=1048576`，通过普通 read 将内容读入用户态，避免 cat 的 sendfile/splice 路径仅传递 tmpfs 页引用、未触发内存内容恢复。读到 EOF 后解析 dd 的实际字节统计；仅命令退出成功且实际字节与预期完全一致才算读回成功。统计缺失、短读、超长或命令失败均使测试失败。guest 的 dd 必须支持输出 `N bytes ...` 统计（GNU/BusyBox 标准统计格式），脚本用 `LC_ALL=C` 固定语言。
 
-准备阶段已移除 SHA-256。所有 workload 写完后，在源沙箱内部执行 `sync; echo 3 > /proc/sys/vm/drop_caches`，清理 guest 的可回收文件页和目录缓存，再迁移。清理命令需要 guest 权限，失败会使准备失败，记录位于 run-info 的 workload 准备结果 `guest_cache_cleanup` 中。它不会删除文件，也不会丢弃 `/dev/shm` 的 tmpfs workload；不能清除目标宿主机的全部缓存，仍配合原有目标缓存清理。此举减少一个实验变量，不保证消除调度、存储、网络等波动。
+`workload.read_operation` 为 `dd`；每个文件记录 `actual_read_bytes`、`read_bytes_match` 和 `migration_to_read_complete_ms`。总时延使用测试进程单调时钟，从该沙箱发出迁移 HTTP 请求前开始，到对应 dd 命令返回为止；包含 API、CLI 和等待开销，不含独立 SHA 校验。并发流程仍先等待全部迁移完成，再并发读回，各 sandbox 内先 memory 后 disk，因此较早完成的迁移会包含等待其他迁移的时间。`migration_to_read_batch_duration_ms` 记录从整批迁移开始至整批读回结束的墙钟耗时。
+
+吞吐采用 dd 报告的实际字节除以整次 aenv exec/dd 耗时；失败不计入吞吐。`checksum_matches` 保持 null（`not_checked`）；使用 `--verify-sha256` 才额外比较源、目标内容，源端在清 guest 缓存前计算，目标端在全部读回计时结束后计算。读回成功不等于哈希一致；新日志的实际字节校验与总时延会同时写入 `migration-summary.log` 和 `summary.md`，旧日志缺失的字段不补算。
+
+准备阶段默认不计算 SHA-256。所有 workload 写完及可选哈希结束后，在源沙箱内部执行 `sync; echo 3 > /proc/sys/vm/drop_caches`，清理 guest 的可回收文件页和目录缓存，再迁移。清理命令需要 guest 权限，失败会使准备失败，记录位于 run-info 的 workload 准备结果 `guest_cache_cleanup` 中。它不会删除文件，也不会丢弃 `/dev/shm` 的 tmpfs workload；不能清除目标宿主机的全部缓存，仍配合原有目标缓存清理。此举减少一个实验变量，不保证消除调度、存储、网络等波动。
 
 ### 从已有模板创建测试沙箱
 

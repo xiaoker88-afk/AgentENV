@@ -522,6 +522,7 @@ class RunnerTests(unittest.TestCase):
                 current = json.loads(next(pathlib.Path(root).glob("*/run-info.json")).read_text())
                 self.assertEqual(current["migration_batch_duration_ms"], 2000)
                 self.assertEqual(current["post_migration_read_batch_duration_ms"], 3000)
+                self.assertEqual(current["migration_to_read_batch_duration_ms"], 13000)
                 return {"sandbox_id": "s1", "ok": True, "artifacts": {"memory": {
                     "matches": True, "duration_ms": 99000}}}
             def collect(*arguments):
@@ -580,7 +581,7 @@ class RunnerTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 bench.parse_args()
 
-    def test_workload_is_read_with_cat_without_checksum(self):
+    def test_workload_is_read_with_dd_without_checksum(self):
         outputs = {
             "/dev/shm/aenv-migration-memory.bin": "a" * 64,
             "/opt/agentenv-test/aenv-migration-disk.bin": "b" * 64,
@@ -592,14 +593,16 @@ class RunnerTests(unittest.TestCase):
                 self.assertEqual(command, "set -eu; sync; echo 3 > /proc/sys/vm/drop_caches")
                 return {"ok": True, "exit_code": 0, "duration_ms": 1, "stdout": "", "stderr": ""}
             path = next(path for path in outputs if path in command)
-            if "dd if=" not in command:
-                self.assertEqual(command, f"cat {path} > /dev/null")
+            reading = command.startswith("LC_ALL=C dd")
+            if reading:
+                self.assertEqual(command, f"LC_ALL=C dd if={path} of=/dev/null bs=1048576")
+            size = (4 if path.startswith("/dev/shm") else 8) * 1048576
             return {
                 "ok": True,
                 "exit_code": 0,
                 "duration_ms": 20,
                 "stdout": f"{outputs[path]}  {path}\n" if "dd if=" in command else "",
-                "stderr": "",
+                "stderr": f"{size} bytes copied, 0.02 s\n" if reading else "",
             }
 
         with mock.patch.object(bench, "sandbox_exec", side_effect=execute):
@@ -612,7 +615,63 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(prepared["artifacts"]["memory"]["size_bytes"], 4 * 1024 * 1024)
         self.assertEqual(verified["artifacts"]["disk"]["throughput_mib_s"], 400.0)
         self.assertIsNone(verified["artifacts"]["memory"]["checksum_matches"])
-        self.assertEqual(verified["artifacts"]["disk"]["read_operation"], "cat")
+        self.assertEqual(verified["artifacts"]["disk"]["read_operation"], "dd")
+        self.assertEqual(verified["artifacts"]["disk"]["actual_read_bytes"], 8 * 1048576)
+        self.assertTrue(verified["artifacts"]["disk"]["read_bytes_match"])
+
+    def test_dd_read_rejects_missing_short_long_or_failed_reads(self):
+        expected = {"artifacts": {"memory": {"path": "/dev/shm/test", "size_bytes": 104857600}}}
+        for stderr, ok in (("", True), ("4096 bytes copied\n", True),
+                           ("104857601 bytes copied\n", True),
+                           ("104857600 bytes copied\n", False)):
+            with self.subTest(stderr=stderr, ok=ok), mock.patch.object(bench, "sandbox_exec", return_value={
+                "ok": ok, "stderr": stderr, "stdout": "", "duration_ms": 80,
+            }):
+                result = bench.verify_workload("aenv", "gateway", "s1", expected, 1)
+            self.assertFalse(result["ok"])
+            artifact = result["artifacts"]["memory"]
+            self.assertIsNone(artifact["throughput_mib_s"])
+            self.assertIsNone(artifact["migration_to_read_complete_ms"])
+
+    def test_dd_byte_formats_and_continuous_migration_timer(self):
+        expected = {"artifacts": {"memory": {"path": "/dev/shm/test", "size_bytes": 104857600}}}
+        for stderr in ("100+0 records in\n100+0 records out\n104857600 bytes (105 MB, 100 MiB) copied, 1 s\n",
+                       "104857600 bytes (100.0MB) copied, 1.0 seconds\n"):
+            with mock.patch.object(bench, "sandbox_exec", return_value={
+                "ok": True, "stderr": stderr, "stdout": "", "duration_ms": 100,
+            }), mock.patch.object(bench.time, "monotonic_ns", return_value=3_500_000_000):
+                result = bench.verify_workload("aenv", "gateway", "s1", expected, 1_000_000_000)
+            self.assertTrue(result["ok"])
+            self.assertEqual(result["artifacts"]["memory"]["migration_to_read_complete_ms"], 2500)
+            self.assertEqual(result["artifacts"]["memory"]["actual_read_bytes"], 104857600)
+            report = "\n".join(bench.read_completion_summary({"post_migration_reads": [result]}))
+            self.assertIn("104857600 | 104857600 | 通过 | 2500", report)
+
+    def test_migration_start_timestamp_precedes_http_request(self):
+        def request(*_args, **_kwargs):
+            clock.assert_called_once()
+            return {"ok": True}
+        with mock.patch.object(bench.time, "monotonic_ns", return_value=123) as clock, \
+             mock.patch.object(bench, "http_request", side_effect=request):
+            result = bench.migrate_sandbox("gateway", "key", "node-b", "s1")
+        self.assertEqual(result["migration_started_monotonic_ns"], 123)
+
+    def test_real_dd_reports_partial_final_block_and_detects_wrong_expected_size(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = pathlib.Path(root) / "memory ' sample.bin"
+            size = 1048576 + 37
+            path.write_bytes(b"x" * size)
+            expected = {"artifacts": {"memory": {"path": str(path), "size_bytes": size}}}
+            def execute(_binary, _gateway, _sandbox, command):
+                result = subprocess.run(["sh", "-c", command], capture_output=True, text=True, timeout=10)
+                return {"ok": result.returncode == 0, "exit_code": result.returncode,
+                        "stdout": result.stdout, "stderr": result.stderr, "duration_ms": 1}
+            with mock.patch.object(bench, "sandbox_exec", side_effect=execute):
+                result = bench.verify_workload("aenv", "gateway", "s1", expected)
+                self.assertTrue(result["ok"], result)
+                self.assertEqual(result["artifacts"]["memory"]["actual_read_bytes"], size)
+                expected["artifacts"]["memory"]["size_bytes"] += 1
+                self.assertFalse(bench.verify_workload("aenv", "gateway", "s1", expected)["ok"])
 
     def test_workload_size_check_records_actual_size_and_rejects_mismatch(self):
         workload = {"sandbox_id": "s1", "ok": True, "artifacts": {
@@ -934,6 +993,80 @@ class AcquisitionTests(unittest.TestCase):
         self.assertEqual(rows[0]["success_duration_ms"], 20)
         self.assertEqual(rows[0]["duration_ms"], 30)
         self.assertEqual(rows[0]["errors"], 1)
+
+    def timed(self, start, end, **fields):
+        return self.event(schema="agentenv.p2p-acquire.v2", clock_id="process-a",
+                          start_ns=start * 1_000_000, end_ns=end * 1_000_000,
+                          duration_ms=end - start, category="固定文件", **fields)
+
+    def test_active_union_overlaps_nested_adjacent_gaps_and_empty(self):
+        self.assertEqual(bench.interval_union_ns([]), 0)
+        self.assertEqual(bench.interval_union_ns([(0, 10), (5, 15), (20, 25), (2, 3), (15, 16)]), 21)
+        records = [self.timed(0, 10), self.timed(5, 15), self.timed(20, 25)]
+        row = bench.active_throughput_statistics(records)[0]
+        self.assertEqual(row["active_ms"], 20)
+        self.assertEqual(row["throughput_mib_s"], 150)
+
+    def test_active_throughput_requires_intervals_known_bytes_and_no_failures(self):
+        cases = [self.event(category="固定文件"), self.timed(0, 10, bytes=None),
+                 self.timed(0, 10, status="error"), self.timed(0, 0)]
+        for event in cases:
+            with self.subTest(event=event):
+                self.assertIsNone(bench.active_throughput_statistics([event])[0]["throughput_mib_s"])
+        events = [self.timed(0, 10), {**self.timed(5, 15), "clock_id": "restarted"}]
+        self.assertIsNone(bench.active_throughput_statistics(events)[0]["active_ms"])
+
+    def test_iroh_deduplicated_bytes_generate_rate_old_store_samples_do_not(self):
+        records = [self.timed(0, 10, backend="iroh", byte_basis="store_growth_deduplicated"),
+                   self.timed(5, 15, backend="iroh", byte_basis="store_growth_deduplicated", bytes=0)]
+        row = bench.active_throughput_statistics(records)[0]
+        self.assertEqual(row["bytes"], 1048576)
+        self.assertAlmostEqual(row["throughput_mib_s"], 1000 / 15)
+        records[0]["byte_basis"] = "store_growth"
+        self.assertIsNone(bench.active_throughput_statistics(records)[0]["throughput_mib_s"])
+
+    def test_active_summary_excludes_sha_unlinked_and_source_operations(self):
+        normal = self.timed(0, 10)
+        sha = self.timed(20, 30, bytes=2 * 1048576)
+        events = [normal, sha, self.timed(5, 1000, key="unrelated"),
+                  {**normal, "node": "node-a"}]
+        run = {**info(), "verify_sha256": True}
+        report = "\n".join(bench.active_throughput_summary(events, run, [sha], True))
+        self.assertIn("迁移及读回（含SHA前其他操作） | urma | 1.000 | 1/0 | 10.000 | 100.000 | 有效", report)
+        self.assertIn("独立SHA诊断及收尾 | urma | 2.000 | 1/0 | 10.000 | 200.000 | 有效", report)
+        missing = "\n".join(bench.active_throughput_summary(events, run, [], False))
+        self.assertIn("SHA窗口边界缺失", missing)
+
+    def test_v2_parser_checks_clock_interval_and_duration(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory) / "node-b.log"
+            valid = self.timed(0, 10)
+            bad = [{**valid, "end_ns": -1}, {**valid, "clock_id": ""},
+                   {**valid, "duration_ms": 999}]
+            path.write_text("\n".join("AENV_P2P_ACQUIRE " + json.dumps(e) for e in [valid, *bad]))
+            events, _, counts = bench.read_events([path])
+            self.assertEqual(len(events), 1)
+            self.assertEqual(counts["parse_errors"], 3)
+
+    def test_both_reports_keep_stage_and_dd_results_with_both_backends(self):
+        for backend, basis in (("urma", "read_completed"), ("iroh", "store_growth_deduplicated")):
+            with self.subTest(backend=backend), tempfile.TemporaryDirectory() as directory:
+                root = pathlib.Path(directory)
+                (root / "logs").mkdir()
+                run = info()
+                run["post_migration_reads"] = [{"sandbox_id": "s1", "ok": True, "artifacts": {"memory": {
+                    "size_bytes": 104857600, "actual_read_bytes": 104857600,
+                    "read_bytes_match": True, "ok": True, "duration_ms": 80,
+                    "throughput_mib_s": 1250, "migration_to_read_complete_ms": 1500}}}]
+                (root / "run-info.json").write_text(json.dumps(run))
+                event = self.timed(0, 10, backend=backend, byte_basis=basis)
+                (root / "logs" / "node-b.log").write_text(marker() + "\nAENV_P2P_ACQUIRE " + json.dumps(event))
+                report = bench.summarize_run(root)
+                for path in (report, root / "summary.md"):
+                    text = path.read_text()
+                    self.assertIn("100.000 | 有效", text)
+                    self.assertIn("migration_total", text)
+                    self.assertIn("104857600 | 104857600 | 通过 | 1500", text)
 
     def test_shared_key_is_counted_once_and_unlinked_is_explicit(self):
         events = [self.event(kind="mapping", snapshot_id="snap1", key="layer/shared"),

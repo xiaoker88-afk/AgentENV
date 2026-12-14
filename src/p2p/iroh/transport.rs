@@ -81,6 +81,7 @@ pub struct IrohBlobsP2pTransport {
     lookup_timeout: Duration,
     fetch_timeout: Duration,
     pending_gc: Arc<AtomicBool>,
+    download_observations: crate::p2p::acquire::DownloadObservations,
 }
 
 impl IrohBlobsP2pTransport {
@@ -167,6 +168,7 @@ impl IrohBlobsP2pTransport {
             lookup_timeout: config.lookup_timeout,
             fetch_timeout: config.fetch_timeout,
             pending_gc,
+            download_observations: Default::default(),
         })
     }
 
@@ -411,31 +413,47 @@ impl IrohBlobsP2pTransport {
         providers: Vec<iroh::EndpointId>,
     ) -> Result<TempTag> {
         let tag = self.pin_blob(request.hash).await?;
-        // Downloader returns no wire byte counter. Observe validated store growth
-        // separately; this is NOT NIC traffic and concurrent overlapping requests
-        // can overlap in these observations.
+        // Sample whole-blob verified bytes under a per-blob observation lock.
+        // Concurrent downloads share the baseline and cannot count growth twice.
+        // The download itself remains concurrent and is timed without HTTP export.
         let remote = self.store.remote();
-        let before = remote.local_for_request(request.clone()).await.ok();
-        let started = std::time::Instant::now();
+        let observation = self.download_observations.lease(request.hash.to_string());
+        let blob_request = GetRequest::blob(request.hash);
+        {
+            let mut counter = observation.counter.lock().await;
+            if counter.is_none() {
+                *counter = remote
+                    .local_for_request(blob_request.clone())
+                    .await
+                    .ok()
+                    .map(|local| local.local_bytes());
+            }
+        }
+        let acquisition = crate::p2p::acquire::AcquisitionTimer::start();
         let operation = "download P2P artifact blob";
         let download = self.downloader.download(request.clone(), providers);
         let result = tokio::time::timeout(self.fetch_timeout, download)
             .await
             .map_err(|_| Error::Timeout { operation })
             .and_then(|result| result.map_err(|err| Error::internal_message(operation, err)));
-        let elapsed = started.elapsed();
-        let after = remote.local_for_request(request).await.ok();
-        let bytes = before
-            .zip(after)
-            .map(|(before, after)| after.local_bytes().saturating_sub(before.local_bytes()));
+        let interval = acquisition.finish();
+        let bytes = {
+            let mut counter = observation.counter.lock().await;
+            let after = remote
+                .local_for_request(blob_request)
+                .await
+                .ok()
+                .map(|local| local.local_bytes());
+            crate::p2p::acquire::DownloadObservation::growth(&mut counter, after)
+        };
         crate::p2p::acquire::record(
             IROH_BACKEND_ID,
             key,
             "blob_download",
-            elapsed,
+            interval,
             result.is_ok(),
             bytes,
-            "store_growth",
+            "store_growth_deduplicated",
         );
         result?;
         Ok(tag)

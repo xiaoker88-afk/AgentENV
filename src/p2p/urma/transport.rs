@@ -576,6 +576,7 @@ impl UrmaP2pTransport {
             while remaining > 0 {
                 let chunk_len = remaining.min(window);
                 let read_start = Instant::now();
+                let acquisition = crate::p2p::acquire::AcquisitionTimer::start();
                 let read_timer = StageTimer::start(&key, "read_window");
                 trace!(
                     key,
@@ -599,7 +600,7 @@ impl UrmaP2pTransport {
                         URMA_BACKEND_ID,
                         &key,
                         "read_window",
-                        read_start.elapsed(),
+                        acquisition.finish(),
                         false,
                         None,
                         "read_completed",
@@ -609,12 +610,13 @@ impl UrmaP2pTransport {
                     let _ = tx.send(Err(err)).await;
                     break;
                 }
+                let acquisition = acquisition.finish();
                 read_timer.finish();
                 crate::p2p::acquire::record(
                     URMA_BACKEND_ID,
                     &key,
                     "read_window",
-                    read_start.elapsed(),
+                    acquisition,
                     true,
                     Some(chunk_len),
                     "read_completed",

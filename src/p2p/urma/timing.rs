@@ -26,7 +26,16 @@ impl StageTimer {
 impl Drop for StageTimer {
     fn drop(&mut self) {
         let duration_ms = self.started.elapsed().as_secs_f64() * 1000.0;
-        if self.status == "ok"
+        if self.status == "ok" && self.stage.starts_with("catalog_") {
+            tracing::debug!(
+                target: "agentenv::p2p::urma::timing",
+                key = %self.key,
+                stage = self.stage,
+                status = self.status,
+                duration_ms,
+                "urma stage timing"
+            );
+        } else if self.status == "ok"
             && matches!(
                 self.stage,
                 "bounce_pool_lease"

@@ -43,7 +43,7 @@ impl VirtualFile for P2pRangeFile {
         let headers_ms = started.elapsed().as_secs_f64() * 1000.0;
         let body_started = Instant::now();
         let bytes = response.bytes().await?;
-        tracing::info!(
+        tracing::trace!(
             offset,
             bytes = bytes.len(),
             headers_ms,
